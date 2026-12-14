@@ -418,8 +418,8 @@ impl Launcher {
                 self.render();
             }
             48 => {}
-            51 if apps && mods == OPT => {
-                if !ev.isARepeat() { self.dismiss(); }
+            code if apps && is_close_shortcut(code, mods) => {
+                if !ev.isARepeat() { self.dismiss(mods == CTRL); }
             }
             _ => return false,
         }
@@ -456,9 +456,10 @@ impl Launcher {
         }
     }
 
-    fn dismiss(&self) {
+    fn dismiss(&self, explicit_close: bool) {
         let mut state = self.state.borrow_mut();
-        if state.address.is_some() && !state.navigated { return; }
+        // Keep Option-Delete safe while editing a typed address.
+        if !explicit_close && state.address.is_some() && !state.navigated { return; }
         state.navigated = false;
         match state.selected() {
             Some(Target::Page(i)) => {
@@ -516,6 +517,10 @@ impl Launcher {
     }
 }
 
+fn is_close_shortcut(code: u16, mods: u64) -> bool {
+    matches!((code, mods), (7, CTRL) | (51, OPT))
+}
+
 fn center_label(label: &NSTextField, x: f64, width: f64, center_y: f64) {
     let height = label.intrinsicContentSize().height.ceil();
     label.setFrame(NSRect::new(NSPoint::new(x, (center_y - height / 2.0).round()), NSSize::new(width, height)));
@@ -524,6 +529,17 @@ fn center_label(label: &NSTextField, x: f64, width: f64, center_y: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn close_is_control_x_or_option_delete_only() {
+        let x = crate::config::keycode("x").unwrap();
+        assert!(is_close_shortcut(x, CTRL));
+        assert!(is_close_shortcut(51, OPT));
+        for mods in [0, CMD, SHIFT, OPT, CTRL | SHIFT, CTRL | CMD] {
+            assert!(!is_close_shortcut(x, mods));
+        }
+        assert!(!is_close_shortcut(51, CTRL));
+    }
 
     #[test]
     fn unknown_addresses_open_without_suggestions() {

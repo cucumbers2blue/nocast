@@ -24,9 +24,9 @@ curl -fsSL https://raw.githubusercontent.com/cucumbers2blue/nocast/main/install.
 Press **⌘Space** to see live tabs and running apps immediately. Use ↑, ↓, Tab or Shift-Tab to navigate. Return focuses the selection. Escape or ⌘Space dismisses the panel.
 
 - A tab replaces its browser and browser window. A single-window app has one row searchable by both app and window title. Multiple windows get separate rows. Finder only appears for actual folder windows.
-- Type to search titles, configured names and saved sites. An open site inherits its saved name and shortcut. Unconfigured addresses are never added to autocomplete or history.
+- Type the beginning of a title, app name, configured shortcut name or saved domain. Matching ignores case and never skips letters or starts mid-word. An open site inherits its saved name and shortcut. Unconfigured addresses are never added to autocomplete or history.
 - Type or paste a web address and press Return. A domain can focus an existing page on that site. A specific path or query targets that page. If there is no match, the configured browser opens it. Bare domains use HTTPS and loopback addresses default to HTTP. Browser Automation access is needed to detect open tabs.
-- Option-Delete closes the selected tab or window, or requests a normal quit for an app. Type `?` and press Return to edit the config.
+- Ctrl-X or Option-Delete closes the highlighted tab or window, or requests a normal quit for a running app. Saved shortcuts are unaffected. Command-X still cuts text. Type `?` and press Return to edit the config.
 - Site icons come from the site's own origin. A globe appears while loading or when no icon is available. Native app icons come from macOS.
 
 The former `browser-tabs` and `go-to-url` settings are ignored. Neither ⌥⌘L nor ⌥⌘B is reserved by the launcher.

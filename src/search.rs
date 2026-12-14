@@ -134,7 +134,7 @@ pub fn build(desktop: &Desktop, tabs: &[Tab], config: &Config) -> Vec<Entry> {
         let shortcut = saved.hotkey.map(|h| h.to_string());
         let (kind, icon) = if let Some(url) = &saved.url {
             if let Some(row) = rows.iter_mut().find(|r| r.site.as_ref().is_some_and(|u| browser::matches(u, url))) {
-                row.aliases.extend([saved.name.to_lowercase(), url.to_lowercase()]);
+                row.aliases.extend([saved.name.to_lowercase(), site_key(url)]);
                 if let Some(key) = shortcut { row.detail = key; }
                 continue;
             }
@@ -146,37 +146,40 @@ pub fn build(desktop: &Desktop, tabs: &[Tab], config: &Config) -> Vec<Entry> {
         };
         let mut row = Entry::new(&saved.name, shortcut.as_deref().unwrap_or(kind), Target::Saved(i), icon);
         row.site = saved.url.clone();
-        if let Some(url) = &saved.url { row.aliases.push(url.to_lowercase()); }
+        if let Some(url) = &saved.url { row.aliases.push(site_key(url)); }
         rows.push(row);
     }
     rows
 }
 
+// Match saved addresses from the host, so "h" never matches every HTTPS site.
+fn site_key(url: &str) -> String {
+    let url = url.to_lowercase();
+    let host = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).unwrap_or(&url);
+    host.strip_prefix("www.").unwrap_or(host).to_owned()
+}
+
 pub fn matches(entries: &[Entry], query: &str) -> Vec<usize> {
     let query = query.trim().to_lowercase();
     if query.is_empty() {
-        return entries.iter().enumerate().filter(|(_,e)| !matches!(e.target, Target::Saved(_))).map(|(i,_)| i).collect();
+        return entries.iter().enumerate().filter(|(_, e)| !matches!(e.target, Target::Saved(_))).map(|(i, _)| i).collect();
     }
     if query == "?" { return vec![]; }
-    let mut scored = vec![];
-    for (i,e) in entries.iter().enumerate() {
-        let best = std::iter::once(&e.key).chain(&e.aliases).filter_map(|key| {
-            Some(if *key == query { 0 }
-                else if key.starts_with(&query) { 1 }
-                else if key.split_whitespace().any(|w| w.starts_with(&query)) { 2 }
-                else if key.contains(&query) { 3 }
-                else if is_subsequence(&query, key) { 4 }
-                else { return None })
-        }).min();
-        if let Some(score) = best { scored.push((score, matches!(e.target, Target::Saved(_)), i)); }
-    }
-    scored.sort_unstable();
-    scored.into_iter().map(|(_,_,i)| i).collect()
-}
+    let query = if query.contains("://") || query.starts_with("www.") { site_key(&query) } else { query };
+    if query.is_empty() { return vec![]; }
 
-fn is_subsequence(needle: &str, text: &str) -> bool {
-    let mut chars = text.chars();
-    needle.chars().all(|c| chars.any(|h| h == c))
+    // Preserve live-before-saved ordering within exact matches and prefixes.
+    let mut exact = Vec::new();
+    let mut prefixes = Vec::new();
+    for (i, entry) in entries.iter().enumerate() {
+        let mut keys = std::iter::once(&entry.key).chain(&entry.aliases).filter(|k| k.starts_with(&query));
+        if let Some(first) = keys.next() {
+            if first == &query || keys.any(|k| k == &query) { exact.push(i); }
+            else { prefixes.push(i); }
+        }
+    }
+    exact.extend(prefixes);
+    exact
 }
 
 #[cfg(test)]
@@ -199,12 +202,35 @@ mod tests {
         let titles = |q| matches(&rows, q).into_iter().map(|i| rows[i].title.as_str()).collect::<Vec<_>>();
         assert_eq!(titles(""), ["Home / X", "ChatGPT"]);
         assert_eq!(titles("x.com"), ["Home / X"]);
-        assert_eq!(titles("spotlight"), ["ChatGPT"]);
+        assert!(titles("spotlight").is_empty());
+        assert_eq!(titles("Fix dupl"), ["ChatGPT"]);
+        assert_eq!(titles("https://www.x.com"), ["Home / X"]);
         assert!(titles("finder").is_empty());
         assert!(titles("safari").is_empty());
         assert_eq!(titles("mail"), ["Mail"]);
         assert!(matches!(&rows[0].icon, Icon::Site(x) if x == "https://x.com"));
         assert!(matches!(&rows[1].icon, Icon::App(1)));
+    }
+
+    #[test]
+    fn only_contiguous_prefixes_match() {
+        let desktop = Desktop { apps: vec![
+            app(1, "Reminders", "reminders", &[]),
+            app(2, "Dictionary", "dict", &[]),
+            app(3, "Disk Utility", "disk", &[]),
+        ], ..Desktop::default() };
+        let cfg = Config::parse("classes https://my-school.example.edu\nnotes https://notes.example.edu");
+        let tabs = [Tab::fixture(4, "7 products that improved my life", "https://youtube.com/watch"),
+                    Tab::fixture(4, "Inbox - Daily", "https://mail.example.org")];
+        let rows = build(&desktop, &tabs, &cfg);
+        let titles = |q| matches(&rows, q).into_iter().map(|i| rows[i].title.as_str()).collect::<Vec<_>>();
+        assert_eq!(titles("d"), ["Dictionary", "Disk Utility"]);
+        assert_eq!(titles(" DiC "), ["Dictionary"]);
+        assert_eq!(titles("disk u"), ["Disk Utility"]);
+        assert_eq!(titles("no"), ["notes"]);
+        for q in ["daily", "duct", "util", "dsk", "h", "edu"] {
+            assert!(matches(&rows, q).is_empty(), "{q}");
+        }
     }
 
     #[test]
