@@ -1,16 +1,14 @@
-// Browser integration for websites, YouTube search and the open-tab picker.
-// Talks to Safari, or Chrome/Helium with `browser chrome`/`browser helium`, via AppleScript (macOS asks once for permission).
-
+//! Native browser integration. Safari, Chrome and Helium share one worker.
+use crate::events::{Client, Value, all, at, by_id, number, text};
+use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
+use objc2_foundation::NSAppleEventDescriptor as Desc;
+use std::sync::LazyLock;
 use crate::config::Browser;
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
-use objc2::{msg_send, AnyThread};
 use objc2_app_kit::{NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
-use objc2_foundation::{NSArray, NSError, NSURL, NSURLComponents};
-use objc2_foundation::{NSAppleEventDescriptor, NSAppleScript, NSDictionary, NSNumber, NSString};
-
+use objc2_foundation::{NSArray, NSError, NSURL, NSURLComponents, NSString};
 impl Browser {
-    fn id(self) -> &'static str {
+    pub fn id(self) -> &'static str {
         match self {
             Browser::Safari => "com.apple.Safari",
             Browser::Chrome => "com.google.Chrome",
@@ -19,7 +17,7 @@ impl Browser {
     }
 }
 
-/// The AppleScript name, also used in logs.
+/// macOS display name.
 impl std::fmt::Display for Browser {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
@@ -30,12 +28,7 @@ impl std::fmt::Display for Browser {
     }
 }
 
-pub fn open(url: &str, b: Browser) {
-    go(url, None, b);
-}
-
-/// The URL bar is for web navigation only. Do not pass user input to a shell,
-/// AppleScript, or arbitrary macOS URL handlers.
+/// Accept web addresses only. Never route typed input to arbitrary URL handlers.
 fn web_url(input: &str) -> Option<Retained<NSURL>> {
     let input = input.trim();
     if input.is_empty() || input.contains('\\') || input.chars().any(char::is_control) {
@@ -66,8 +59,8 @@ fn web_url(input: &str) -> Option<Retained<NSURL>> {
 }
 
 /// Ask Launch Services to open exactly this address, without enumerating tabs.
-pub fn go_to_url(input: &str, browser: Browser) -> bool {
-    let Some(url) = web_url(input) else { return false };
+fn launch(input: &str, browser: Browser) -> bool {
+    let Some(url) = NSURL::URLWithString(&NSString::from_str(input)) else { return false };
     let ws = NSWorkspace::sharedWorkspace();
     let Some(app) = ws.URLForApplicationWithBundleIdentifier(&NSString::from_str(browser.id())) else {
         log!("{browser} not found");
@@ -84,193 +77,169 @@ pub fn go_to_url(input: &str, browser: Browser) -> bool {
     true
 }
 
-/// YouTube search: load the results in an open youtube.com tab (the front one if it is
-/// one), or in a new tab.
-pub fn search_youtube(query: &str, b: Browser) {
-    go(&youtube_url(query), Some(YOUTUBE), b);
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct OpenTab {
-    window: i64,
-    index: i64,
-    id: Option<i64>,
-    title: String,
+#[derive(Clone, Debug, Default)]
+pub struct Tab {
+    pub pid: i32,
+    window: String,
+    index: i32,
+    id: Option<String>,
+    pub title: String,
     pub url: String,
+    active: bool,
 }
 
-impl OpenTab {
-    pub fn label(&self) -> &str {
-        if !self.title.trim().is_empty() {
-            &self.title
-        } else if !self.url.trim().is_empty() {
-            &self.url
-        } else {
-            "Untitled tab"
-        }
+impl Browser {
+    fn tab_code(self) -> &'static [u8; 4] {
+        if self == Self::Safari { b"bTab" } else { b"CrTb" }
+    }
+    fn url_code(self) -> &'static [u8; 4] {
+        if self == Self::Safari { b"pURL" } else { b"URL " }
     }
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct OpenTabs {
-    pid: i32,
-    pub tabs: Vec<OpenTab>,
+fn string(value: &Desc) -> String {
+    value.stringValue().map(|v| v.to_string()).unwrap_or_default()
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub enum TabAction {
-    Select,
-    Close,
+fn window(b: Browser, id: &str) -> Option<Value> {
+    let key = if b == Browser::Safari { number(id.parse().ok()?) } else { text(id) };
+    Some(by_id(b"cwin", &Desc::nullDescriptor(), &key))
 }
 
-pub fn open_tabs(b: Browser, prompt: bool) -> Option<OpenTabs> {
-    let Some(app) = running_app(b) else {
-        return Some(OpenTabs { pid: 0, tabs: vec![] });
-    };
-    if !allowed(b, prompt) {
-        log!("{b} tabs require permission in System Settings > Privacy & Security > Automation > nocast");
-        return None;
-    }
-    let listing = execute(b, &describe_tabs(b))?;
-    let tabs = (1..=listing.numberOfItems())
-        .filter_map(|i| {
-            let item = listing.descriptorAtIndex(i)?;
-            let field = |n| item.descriptorAtIndex(n)?.stringValue().map(|s| s.to_string());
-            Some(OpenTab {
-                window: field(1)?.parse().ok()?,
-                index: field(2)?.parse().ok()?,
-                id: match b {
-                    Browser::Safari => None,
-                    Browser::Chrome | Browser::Helium => Some(field(3)?.parse().ok()?),
-                },
-                title: field(4).unwrap_or_default(),
-                url: field(5).unwrap_or_default(),
-            })
-        })
-        .collect();
-    Some(OpenTabs { pid: app.processIdentifier(), tabs })
-}
-
-impl OpenTabs {
-    pub fn act(&self, b: Browser, index: usize, action: TabAction) -> bool {
-        let Some(tab) = self.tabs.get(index) else { return false };
-        if !running_app(b).is_some_and(|app| app.processIdentifier() == self.pid) {
-            return false;
-        }
-        run(b, &tab_action_script(b, tab, action)).as_deref() == Some("ok")
-    }
-}
-
-fn tab_action_script(b: Browser, tab: &OpenTab, action: TabAction) -> String {
-    let (window, target) = match (tab.id, action) {
-        (Some(id), TabAction::Select) => (
-            format!("\"{}\"", tab.window),
-            format!(r#"
-                set pageIDs to id of every tab of w
-                set pickedIndex to 0
-                repeat with i from 1 to count of pageIDs
-                    if (item i of pageIDs as text) is "{id}" then
-                        set pickedIndex to i as integer
-                        exit repeat
-                    end if
-                end repeat
-                if pickedIndex is 0 then return "stale""#),
-        ),
-        (Some(id), TabAction::Close) => (
-            format!("\"{}\"", tab.window),
-            format!("set pickedTab to tab id \"{id}\" of w"),
-        ),
-        (None, _) => {
-            // Safari exposes tab positions. Check the selected slot before acting on it.
-            let title = escape(&tab.title);
-            let url = escape(&tab.url);
-            (tab.window.to_string(), format!(r#"
-                set pickedTab to tab {} of w
-                set pageTitle to name of pickedTab
-                set pageURL to URL of pickedTab
-                if pageTitle is missing value then set pageTitle to ""
-                if pageURL is missing value then set pageURL to ""
-                considering case
-                    if pageTitle is not "{title}" or pageURL is not "{url}" then return "stale"
-                end considering"#, tab.index))
-        }
-    };
-    let command = match action {
-        TabAction::Close => "close pickedTab".to_string(),
-        TabAction::Select => {
-            let (minimized, select) = match b {
-                Browser::Safari => ("miniaturized", "set current tab of w to pickedTab"),
-                // Chromium exposes the selected tab as read-only. Resolve its current
-                // position by ID since the tab may have moved since the picker opened.
-                Browser::Chrome | Browser::Helium => ("minimized", "set active tab index of w to pickedIndex"),
-            };
-            format!(r#"
-                {select}
-                try
-                    if {minimized} of w then set {minimized} of w to false
-                end try
-                try
-                    set index of w to 1
-                end try
-                activate"#)
-        }
-    };
-    let app_id = b.id();
-    format!(r#"
-        tell application id "{app_id}"
-            with timeout of 5 seconds
-                set w to window id {window}
-                {target}
-                {command}
-            end timeout
-        end tell
-        return "ok"
-    "#)
+pub fn enqueue(work: impl FnOnce() + Send + 'static) {
+    static QUEUE: LazyLock<DispatchRetained<DispatchQueue>> =
+        LazyLock::new(|| DispatchQueue::new("nocast.browser", DispatchQueueAttr::SERIAL));
+    QUEUE.exec_async(move || objc2::rc::autoreleasepool(|_| work()));
 }
 
 fn running_app(b: Browser) -> Option<Retained<NSRunningApplication>> {
     NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(b.id())).firstObject()
 }
 
-fn describe_tabs(b: Browser) -> String {
-    let (ids, tab_id, check) = match b {
-        Browser::Safari => ("", "0", ""),
-        Browser::Chrome | Browser::Helium => (
-            "set pageIDs to id of every tab of w",
-            "item i of pageIDs",
-            " and pageIDs = (id of every tab of w)",
-        ),
-    };
-    let app_id = b.id();
-    format!(r#"
-set pages to {{}}
-tell application id "{app_id}"
-    with timeout of 5 seconds
-        set windowIDs to id of every window
-        repeat with n from 1 to count of windowIDs
-            set wid to item n of windowIDs
-            try
-                set w to window id wid
-                {ids}
-                set titles to name of every tab of w
-                set urls to URL of every tab of w
-                if (count of titles) = (count of urls){check} then
-                    repeat with i from 1 to count of titles
-                        set pageTitle to item i of titles
-                        set pageURL to item i of urls
-                        if pageTitle is missing value then set pageTitle to ""
-                        if pageURL is missing value then set pageURL to ""
-                        set end of pages to {{wid, i as integer, {tab_id}, pageTitle, pageURL}}
-                    end repeat
-                end if
-            on error errMessage number errNumber
-                if errNumber is not -1728 then error errMessage number errNumber
-            end try
-        end repeat
-    end timeout
-end tell
-return pages
-"#)
+// Fetch whole columns per window, independent of the number of tabs.
+pub fn tabs(b: Browser, prompt: bool) -> Option<Vec<Tab>> {
+    let Some(app) = running_app(b) else { return Some(vec![]) };
+    if !allowed(b, prompt) { return None; }
+    let pid = app.processIdentifier();
+    let client = Client::new(pid);
+    let mut tabs = vec![];
+    let windows = client.list(&all(b"cwin", &Desc::nullDescriptor()), b"ID  ")?;
+    for (n, wid) in windows.iter().enumerate() {
+        let id = string(wid);
+        let win = window(b, &id)?;
+        let pages = all(b.tab_code(), &win);
+        let ids = if b == Browser::Safari { None } else { Some(client.list(&pages, b"ID  ")?) };
+        let titles = client.list(&pages, b"pnam")?;
+        let urls = client.list(&pages, b.url_code())?;
+        if titles.len() != urls.len() || ids.as_ref().is_some_and(|v| v.len() != urls.len()) { return None; }
+        let active = if n != 0 { None } else if b == Browser::Safari {
+            client.get(&crate::events::property(&win, b"cTab"), b"pidx")
+        } else { client.get(&win, b"acTI") };
+        for (i, url) in urls.iter().enumerate() {
+            let index = (i+1) as i32;
+            tabs.push(Tab { pid, window: id.clone(), index, id: ids.as_ref().map(|v| string(&v[i])),
+                title: string(&titles[i]), url: string(url),
+                active: active.as_ref().is_some_and(|v| v.int32Value() == index) });
+        }
+    }
+    debug!("{} browser tabs indexed", tabs.len());
+    Some(tabs)
+}
+
+impl Tab {
+    // Chromium exposes stable IDs. Safari exposes positions, which must be
+    // revalidated before selecting or closing anything from a cached list.
+    fn act(&self, b: Browser, close: bool, navigate: Option<&str>) -> Option<()> {
+        let app = running_app(b)?;
+        if app.processIdentifier() != self.pid { return None; }
+        let client = Client::new(self.pid);
+        let win = window(b, &self.window)?;
+        let (page, index) = if let Some(id) = &self.id {
+            let ids = client.list(&all(b.tab_code(), &win), b"ID  ")?;
+            let i = ids.iter().position(|x| string(x) == *id)?;
+            (by_id(b.tab_code(), &win, &text(id)), i as i32 + 1)
+        } else {
+            let page = at(b.tab_code(), &win, self.index);
+            if string(&*client.get(&page, b.url_code())?) != self.url { return None; }
+            if close && string(&*client.get(&page, b"pnam")?) != self.title { return None; }
+            (page, self.index)
+        };
+        if close { return client.close(&page).then_some(()); }
+        let selected = if b == Browser::Safari { client.set(&win, b"cTab", &page) }
+            else { client.set(&win, b"acTI", &number(index)) };
+        if !selected { return None; }
+        if let Some(url) = navigate { client.set(&page, b.url_code(), &text(url)).then_some(())?; }
+        client.set(&win, b"pmnd", &Desc::descriptorWithBoolean(0));
+        client.set(&win, b"pidx", &number(1));
+        let pid = self.pid;
+        crate::launcher::on_main(move || crate::activate(pid));
+        Some(())
+    }
+
+    pub fn perform(self, b: Browser, close: bool) {
+        enqueue(move || {
+            let success = self.act(b, close, None).is_some();
+            if !success { log!("browser tab changed or unavailable"); }
+            if close || !success { crate::launcher::on_main(|| { crate::launcher::with(|l| l.refresh(true)); }); }
+        });
+    }
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Intent { Typed, Shortcut, YouTube }
+
+fn pick<'a>(pages: &'a [Tab], url: &str, intent: Intent, front: bool) -> Option<&'a Tab> {
+    let mut hits = pages.iter().filter(|tab| match intent {
+        Intent::YouTube => matches(&tab.url, YOUTUBE),
+        Intent::Shortcut => matches(&tab.url, url),
+        Intent::Typed => same_address(&tab.url, url),
+    });
+    let first = hits.clone().next()?;
+    while let Some(tab) = hits.next() {
+        if tab.active {
+            return Some(if front && intent == Intent::Shortcut { hits.next().unwrap_or(first) } else { tab });
+        }
+    }
+    Some(first)
+}
+
+// A bare site can focus a deep link. Explicit paths, query strings and
+// fragments identify individual pages. Keep their case and query values intact.
+pub fn same_address(tab: &str, input: &str) -> bool {
+    fn split(s: &str) -> (&str, &str) {
+        let raw = s.split_once("://").map_or(s, |(_, tail)| tail);
+        let (host, path) = raw.split_at(raw.find(['/', '?', '#']).unwrap_or(raw.len()));
+        let host = if host.get(..4).is_some_and(|x| x.eq_ignore_ascii_case("www.")) { &host[4..] } else { host };
+        (host, path.strip_prefix('/').unwrap_or(path))
+    }
+    let (a, path) = split(tab);
+    let (b, want) = split(input);
+    !a.is_empty() && a.eq_ignore_ascii_case(b) && (want.is_empty() || path == want)
+}
+
+pub fn address(input: &str) -> Option<String> {
+    let s = input.trim();
+    if !(s.contains('.') || s.contains(':') || s.eq_ignore_ascii_case("localhost")) { return None; }
+    Some(web_url(s)?.absoluteString()?.to_string())
+}
+
+pub fn open(url: &str, b: Browser) { go(url.into(), b, Intent::Shortcut); }
+pub fn typed(url: String, b: Browser) { go(url, b, Intent::Typed); }
+pub fn search_youtube(query: &str, b: Browser) { go(youtube_url(query), b, Intent::YouTube); }
+
+fn go(url: String, b: Browser, intent: Intent) {
+    enqueue(move || {
+        let front = running_app(b).is_some_and(|app| app.isActive());
+        let pages = tabs(b, true);
+        if let Some(tab) = pages.as_deref().and_then(|p| pick(p, &url, intent, front)) {
+            // Never open a duplicate if selection raced a tab move.
+            if tab.act(b, false, (intent == Intent::YouTube).then_some(&url)).is_none() {
+                log!("could not focus existing {b} tab");
+            }
+            return;
+        }
+        crate::launcher::on_main(move || { launch(&url, b); });
+    });
 }
 
 const YOUTUBE: &str = "https://youtube.com";
@@ -286,186 +255,6 @@ pub fn youtube_url(query: &str) -> String {
         }
     }
     format!("https://www.youtube.com/results?search_query={q}")
-}
-
-/// Shows `url`. Without `navigate_in`, switches to a tab already under `url`. With it,
-/// loads `url` in a tab under `navigate_in` instead.
-fn go(url: &str, navigate_in: Option<&str>, b: Browser) {
-    let id = b.id();
-    let running = running_app(b).is_some();
-    debug!("{b}: {url} ({b} running: {running})");
-    if !running {
-        let _ = std::process::Command::new("/usr/bin/open").args(["-b", id, url]).spawn();
-        return;
-    }
-    let front = NSWorkspace::sharedWorkspace()
-        .frontmostApplication()
-        .and_then(|a| a.bundleIdentifier())
-        .is_some_and(|front| front.to_string() == id);
-
-    if !allowed(b, true) {
-        log!("nocast isn't allowed to control {b}. Turn it on in System Settings > Privacy & Security > Automation > nocast > {b}");
-    }
-
-    // If talking to the browser fails for any reason, still open the site.
-    let fallback = || {
-        let _ = std::process::Command::new("/usr/bin/open").args(["-b", id, url]).spawn();
-    };
-    let Some(listing) = run(b, &list_tabs(b)) else {
-        debug!("{b}: couldn't list tabs, opening the URL instead");
-        return fallback();
-    };
-    let tabs = Tabs::parse(&listing);
-    let want = navigate_in.unwrap_or(url);
-    // When navigating, never cycle: reuse the front tab if it matches.
-    let picked = tabs.pick(want, front && navigate_in.is_none());
-    debug!(
-        "{b}: {} tabs, {} match, front tab {:?}, {b} in front: {front} -> {}",
-        tabs.tabs.len(),
-        tabs.tabs.iter().filter(|(_, _, u)| matches(u, want)).count(),
-        tabs.front,
-        picked.map_or("new tab".into(), |(w, t)| format!("window {w} tab {t}"))
-    );
-    match picked {
-        // Found: only switch tabs. Never open the URL again, which would reload it
-        // (unless navigating, e.g. to new YouTube results).
-        Some((window, tab)) => {
-            let mut select = match b {
-                Browser::Safari => format!("set current tab of w to tab {tab} of w"),
-                Browser::Chrome | Browser::Helium => format!("set active tab index of w to {tab}"),
-            };
-            if navigate_in.is_some() {
-                let url = escape(url);
-                select = format!("set URL of tab {tab} of w to \"{url}\"\n                        {select}");
-            }
-            let r = run(b, &format!(
-                r#"tell application "{b}"
-                    with timeout of 30 seconds
-                        set w to window id {window}
-                        try
-                            if miniaturized of w then set miniaturized of w to false
-                        end try
-                        {select}
-                        try
-                            set index of w to 1
-                        end try
-                        activate
-                    end timeout
-                end tell
-                return "ok""#
-            ));
-            if r.is_none() {
-                debug!("{b}: couldn't switch to the tab");
-            }
-        }
-        None => {
-            let url = escape(url);
-            // A new Chrome (or Helium) tab is selected by itself.
-            let (new_tab, new_window) = match b {
-                Browser::Safari => (
-                    format!(r#"tell window 1 to set current tab to (make new tab at end of tabs with properties {{URL:"{url}"}})"#),
-                    format!(r#"make new document with properties {{URL:"{url}"}}"#),
-                ),
-                Browser::Chrome | Browser::Helium => (
-                    format!(r#"make new tab at end of tabs of window 1 with properties {{URL:"{url}"}}"#),
-                    format!(r#"set URL of active tab of (make new window) to "{url}""#),
-                ),
-            };
-            let r = run(b, &format!(
-                r#"tell application "{b}"
-                    with timeout of 30 seconds
-                        try
-                            {new_tab}
-                        on error
-                            {new_window}
-                        end try
-                        activate
-                    end timeout
-                end tell
-                return "ok""#
-            ));
-            if r.is_none() {
-                debug!("{b}: script failed, opening the URL instead");
-                fallback();
-            }
-        }
-    }
-}
-
-/// For a string literal inside an AppleScript.
-fn escape(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
-        .replace('\t', "\\t")
-}
-
-/// One line per tab: "window id<TAB>tab index<TAB>url". The first line is
-/// "front<TAB>window id<TAB>current tab index" for the frontmost window.
-fn list_tabs(b: Browser) -> String {
-    let front_tab = match b {
-        Browser::Safari => "index of current tab of window 1",
-        Browser::Chrome | Browser::Helium => "active tab index of window 1",
-    };
-    format!(r#"
-set tabChar to character id 9
-set res to ""
-tell application "{b}"
-    with timeout of 30 seconds
-        try
-            set res to "front" & tabChar & (id of window 1) & tabChar & ({front_tab}) & linefeed
-        end try
-        -- Fetch the ids first: looping over "id of every window" directly
-        -- makes AppleScript ask {b} for "item 1 of id of every window".
-        set wids to id of every window
-        repeat with n from 1 to count of wids
-            set wid to item n of wids
-            try
-                set urls to URL of every tab of window id wid
-                repeat with i from 1 to count of urls
-                    set u to item i of urls
-                    if u is missing value then set u to ""
-                    set res to res & wid & tabChar & i & tabChar & u & linefeed
-                end repeat
-            end try
-        end repeat
-    end timeout
-end tell
-return res
-"#)
-}
-
-fn run(b: Browser, source: &str) -> Option<String> {
-    Some(execute(b, source)?.stringValue().map(|s| s.to_string()).unwrap_or_default())
-}
-
-fn execute(b: Browser, source: &str) -> Option<Retained<NSAppleEventDescriptor>> {
-    let script = NSAppleScript::initWithSource(NSAppleScript::alloc(), &NSString::from_str(source))?;
-    let mut error: Option<Retained<NSDictionary<NSString, AnyObject>>> = None;
-    // Returns nil on error (the generated binding assumes it never does, so call it directly).
-    let result: Option<Retained<NSAppleEventDescriptor>> =
-        unsafe { msg_send![&*script, executeAndReturnError: Some(&mut error)] };
-    if let Some(e) = error {
-        let get = |k: &str| {
-            let Some(v) = e.objectForKey(&NSString::from_str(k)) else { return String::new() };
-            if let Some(s) = v.downcast_ref::<NSString>() {
-                s.to_string()
-            } else if let Some(n) = v.downcast_ref::<NSNumber>() {
-                n.integerValue().to_string()
-            } else {
-                String::new()
-            }
-        };
-        let which = source.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
-        log!(
-            "{b} script failed: error {}: {} (script starting \"{which}\")",
-            get("NSAppleScriptErrorNumber"),
-            get("NSAppleScriptErrorMessage"),
-        );
-        return None;
-    }
-    result
 }
 
 /// Asks macOS whether nocast may send Apple Events to the browser, prompting if needed.
@@ -494,46 +283,6 @@ fn allowed(b: Browser, prompt: bool) -> bool {
         }
     );
     status == 0 || (prompt && status != -1743)
-}
-
-#[derive(Debug, Default)]
-struct Tabs {
-    front: Option<(i64, i64)>,
-    tabs: Vec<(i64, i64, String)>,
-}
-
-impl Tabs {
-    fn parse(text: &str) -> Tabs {
-        let mut t = Tabs::default();
-        for line in text.lines() {
-            let mut f = line.splitn(3, '\t');
-            let (Some(a), Some(b), c) = (f.next(), f.next(), f.next()) else { continue };
-            let Ok(b) = b.trim().parse::<i64>() else { continue };
-            if a == "front" {
-                if let Some(Ok(c)) = c.map(|c| c.trim().parse::<i64>()) {
-                    t.front = Some((b, c));
-                }
-            } else if let Ok(a) = a.trim().parse::<i64>() {
-                t.tabs.push((a, b, c.unwrap_or("").to_string()));
-            }
-        }
-        t
-    }
-
-    /// The tab to show: if the browser is in front and already on a match, the next match
-    /// (or the same one if it's the only one); otherwise the front window's tab if it
-    /// matches, else the first match.
-    fn pick(&self, url: &str, browser_front: bool) -> Option<(i64, i64)> {
-        let hits: Vec<(i64, i64)> = self
-            .tabs
-            .iter()
-            .filter(|(_, _, u)| matches(u, url))
-            .map(|(w, t, _)| (*w, *t))
-            .collect();
-        let first = *hits.first()?;
-        let Some(i) = self.front.and_then(|f| hits.iter().position(|h| *h == f)) else { return Some(first) };
-        Some(if browser_front { hits[(i + 1) % hits.len()] } else { hits[i] })
-    }
 }
 
 /// "https://www.github.com/foo/bar?x" matches "github.com/foo", but not "github.community".
@@ -584,19 +333,6 @@ mod tests {
     }
 
     #[test]
-    fn chromium_tab_selection_resolves_the_id_before_setting_the_index() {
-        let tab = OpenTab { window: 7, index: 3, id: Some(42), title: String::new(), url: String::new() };
-        for browser in [Browser::Chrome, Browser::Helium] {
-            let script = tab_action_script(browser, &tab, TabAction::Select);
-            assert!(script.contains("id of every tab of w"));
-            assert!(script.contains(r#"if (item i of pageIDs as text) is "42""#));
-            assert!(script.contains(r#"if pickedIndex is 0 then return "stale""#));
-            assert!(script.contains("set active tab index of w to pickedIndex"));
-            assert!(!script.contains("set active tab of w"));
-        }
-    }
-
-    #[test]
     fn url_matching() {
         assert!(matches("https://mail.google.com/mail/u/0/#inbox", "https://mail.google.com"));
         assert!(matches("http://www.github.com/", "https://github.com"));
@@ -613,25 +349,6 @@ mod tests {
     }
 
     #[test]
-    fn picking_tabs() {
-        let t = Tabs::parse(
-            "front\t7\t2\n7\t1\thttps://apple.com\n7\t2\thttps://mail.google.com/a\n7\t3\t\n9\t1\thttps://mail.google.com/b\n",
-        );
-        assert_eq!(t.front, Some((7, 2)));
-        assert_eq!(t.tabs.len(), 4);
-        let gmail = "https://mail.google.com";
-        // Browser in front, on a Gmail tab: go to the next Gmail tab.
-        assert_eq!(t.pick(gmail, true), Some((9, 1)));
-        // Browser in the background: just bring the current Gmail tab forward.
-        assert_eq!(t.pick(gmail, false), Some((7, 2)));
-        // Not on a match: first match. Only one match: stay on it.
-        assert_eq!(t.pick("apple.com", true), Some((7, 1)));
-        assert_eq!(t.pick("apple.com", false), Some((7, 1)));
-        // Not open anywhere.
-        assert_eq!(t.pick("https://example.com", true), None);
-    }
-
-    #[test]
     fn youtube_search_url() {
         let base = "https://www.youtube.com/results?search_query=";
         assert_eq!(youtube_url("lofi hip hop"), format!("{base}lofi+hip+hop"));
@@ -640,10 +357,6 @@ mod tests {
         assert_eq!(youtube_url("say \"hi\" \\ 'x'"), format!("{base}say+%22hi%22+%5C+%27x%27"));
         assert_eq!(youtube_url("café 日本"), format!("{base}caf%C3%A9+%E6%97%A5%E6%9C%AC"));
         assert_eq!(youtube_url("a-b_c.d~e"), format!("{base}a-b_c.d~e"));
-        // Safe inside an AppleScript string as is.
-        let u = youtube_url("\"\\\n\t");
-        assert!(!u.contains(['"', '\\', '\n', '\t']));
-        assert_eq!(escape(r#"a"b\c"#), r#"a\"b\\c"#);
         // Results go to an open youtube.com tab, not music.youtube.com or m.youtube.com.
         assert!(matches(&youtube_url("x"), YOUTUBE));
         assert!(matches("https://www.youtube.com/watch?v=1", YOUTUBE));
@@ -652,22 +365,30 @@ mod tests {
     }
 
     #[test]
-    fn navigating_reuses_the_front_tab() {
-        let t = Tabs::parse("front\t7\t2\n7\t1\thttps://www.youtube.com/a\n7\t2\thttps://www.youtube.com/b\n");
-        // What search_youtube passes: never cycle to the next match.
-        assert_eq!(t.pick(YOUTUBE, false), Some((7, 2)));
+    fn address_selection_is_not_a_prefix_search() {
+        assert!(same_address("https://www.x.com/home", "https://x.com/"));
+        assert!(same_address("https://example.org/A?q=1#top", "https://EXAMPLE.org/A?q=1#top"));
+        assert!(!same_address("https://example.org/A", "https://example.org/a"));
+        assert!(!same_address("https://example.org/a/b", "https://example.org/a"));
+        assert!(!same_address("https://example.org/?a=1", "https://example.org/?a=2"));
+        assert!(!same_address("https://example.org.uk", "https://example.org"));
     }
 
     #[test]
-    fn scripts_name_the_browser() {
-        let safari = list_tabs(Browser::Safari);
-        assert!(safari.contains("tell application \"Safari\"") && safari.contains("(index of current tab of window 1)"));
-        let chrome = list_tabs(Browser::Chrome);
-        assert!(chrome.contains("tell application \"Google Chrome\"") && chrome.contains("(active tab index of window 1)"));
-        assert_eq!(Browser::Chrome.id(), "com.google.Chrome");
-        // Helium is Chromium: the same script as Chrome, under its own name.
-        let helium = list_tabs(Browser::Helium);
-        assert_eq!(helium, chrome.replace("Google Chrome", "Helium"));
-        assert_eq!(Browser::Helium.id(), "net.imput.helium");
+    fn shortcuts_cycle_but_typed_sites_and_youtube_reuse_the_active_tab() {
+        let pages = [Tab { url: "https://youtube.com/a".into(), active: true, ..Tab::default() },
+                     Tab { url: "https://youtube.com/b".into(), ..Tab::default() }];
+        for (intent, front, i) in [(Intent::Typed, true, 0), (Intent::YouTube, true, 0),
+            (Intent::Shortcut, false, 0), (Intent::Shortcut, true, 1)] {
+            assert_eq!(pick(&pages, YOUTUBE, intent, front).unwrap().url, pages[i].url);
+        }
+        assert!(pick(&pages, "https://example.org", Intent::Typed, true).is_none());
+    }
+}
+
+#[cfg(test)]
+impl Tab {
+    pub fn fixture(pid: i32, title: &str, url: &str) -> Self {
+        Self { pid, title: title.into(), url: url.into(), ..Self::default() }
     }
 }

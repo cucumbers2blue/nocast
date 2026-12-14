@@ -3,7 +3,9 @@ use objc2::{AnyThread, rc::Retained};
 use objc2_app_kit::{NSImage, NSRunningApplication};
 use objc2_foundation::{NSData, NSString, NSURLComponents};
 use std::collections::HashMap;
-use std::sync::mpsc::{self, Sender};
+use crate::search::Icon;
+use objc2_app_kit::NSWorkspace;
+use objc2_foundation::{NSError, NSHTTPURLResponse, NSMutableURLRequest, NSURLResponse, NSURLSession, NSURLSessionConfiguration, NSURL};
 use std::time::{Duration, Instant};
 
 pub fn origin(url: &str) -> Option<String> {
@@ -21,58 +23,79 @@ pub fn origin(url: &str) -> Option<String> {
 pub struct Icons {
     apps: HashMap<i32, Retained<NSImage>>,
     sites: HashMap<String, (Option<Retained<NSImage>>, Instant)>,
-    fetch: Sender<String>,
+    session: Retained<NSURLSession>,
     globe: Option<Retained<NSImage>>,
 }
 
 impl Icons {
     pub fn new() -> Self {
-        let (fetch, requests) = mpsc::channel::<String>();
-        std::thread::spawn(move || {
-            for site in requests {
-                let data = ["favicon.ico", "apple-touch-icon.png"].iter().find_map(|file| {
-                    let url = format!("{site}/{file}");
-                    let output = std::process::Command::new("/usr/bin/curl").args([
-                        "-q", "--globoff", "-fsSL", "--proto", "=http,https", "--proto-redir", "=http,https",
-                        "--max-time", "3", "--max-redirs", "3", "--max-filesize", "524288", "--", &url,
-                    ]).output().ok()?;
-                    (output.status.success() && !output.stdout.is_empty() && !output.stdout.starts_with(b"<"))
-                        .then_some(output.stdout)
-                });
-                crate::launcher::on_main(move || {
-                    crate::launcher::with(|l| l.icon_loaded(site, data));
-                });
-            }
-        });
-        Self { apps: HashMap::new(), sites: HashMap::new(), fetch,
+        let cfg = NSURLSessionConfiguration::ephemeralSessionConfiguration();
+        cfg.setHTTPCookieStorage(None);
+        cfg.setURLCredentialStorage(None);
+        cfg.setURLCache(None);
+        cfg.setTimeoutIntervalForResource(4.0);
+        cfg.setHTTPMaximumConnectionsPerHost(2);
+        Self { apps: HashMap::new(), sites: HashMap::new(),
+            session: NSURLSession::sessionWithConfiguration(&cfg),
             globe: NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str("globe"), None) }
     }
 
-    pub fn app(&mut self, pid: i32) -> Option<Retained<NSImage>> {
-        if let Some(image) = self.apps.get(&pid) { return Some(image.clone()); }
-        let image = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)?.icon()?;
-        if self.apps.len() >= 256 { self.apps.clear(); }
-        self.apps.insert(pid, image.clone());
-        Some(image)
-    }
-
-    pub fn site(&mut self, site: Option<&str>) -> Option<Retained<NSImage>> {
-        let Some(site) = site else { return self.globe.clone() };
-        if let Some((img, since)) = self.sites.get(site)
-            && (img.is_some() || since.elapsed() < Duration::from_secs(300))
-        {
-            return img.clone().or_else(|| self.globe.clone());
+    pub fn image(&mut self, icon: &Icon) -> Option<Retained<NSImage>> {
+        match icon {
+            Icon::App(pid) => {
+                if let Some(image) = self.apps.get(pid) { return Some(image.clone()); }
+                let image = NSRunningApplication::runningApplicationWithProcessIdentifier(*pid)?.icon()?;
+                if self.apps.len() >= 128 { self.apps.clear(); }
+                self.apps.insert(*pid, image.clone());
+                Some(image)
+            }
+            Icon::File(path) => Some(NSWorkspace::sharedWorkspace().iconForFile(&NSString::from_str(&path.to_string_lossy()))),
+            Icon::Generic => self.globe.clone(),
+            Icon::Site(site) => {
+                if let Some((img, since)) = self.sites.get(site)
+                    && (img.is_some() || since.elapsed() < Duration::from_secs(300)) {
+                    return img.clone().or_else(|| self.globe.clone());
+                }
+                if self.sites.len() >= 128
+                    && let Some(oldest) = self.sites.iter().min_by_key(|(_,(_,t))| *t).map(|(k,_)| k.clone()) {
+                    self.sites.remove(&oldest);
+                }
+                self.sites.insert(site.clone(), (None, Instant::now()));
+                self.fetch(site.clone(), false);
+                self.globe.clone()
+            }
         }
-        if self.sites.len() >= 512 { self.sites.retain(|_, (_, t)| t.elapsed() < Duration::from_secs(300)); }
-        self.sites.insert(site.into(), (None, Instant::now()));
-        let _ = self.fetch.send(site.into());
-        self.globe.clone()
     }
 
-    pub fn store(&mut self, site: String, bytes: Option<Vec<u8>>) -> Option<Retained<NSImage>> {
-        let image = bytes.and_then(|bytes| NSImage::initWithData(NSImage::alloc(), &NSData::from_vec(bytes)));
-        self.sites.insert(site, (image.clone(), Instant::now()));
-        image.or_else(|| self.globe.clone())
+    fn fetch(&self, site: String, fallback: bool) {
+        let file = if fallback { "apple-touch-icon.png" } else { "favicon.ico" };
+        let Some(url) = NSURL::URLWithString(&NSString::from_str(&format!("{site}/{file}"))) else { return };
+        let request = NSMutableURLRequest::requestWithURL(&url);
+        request.setValue_forHTTPHeaderField(Some(&NSString::from_str("bytes=0-524287")), &NSString::from_str("Range"));
+        let done = block2::RcBlock::new(move |data: *mut NSData, response: *mut NSURLResponse, _: *mut NSError| {
+            // The callback owns neither argument. Copy only successful, small responses.
+            let status = unsafe { response.as_ref() }.and_then(|r| r.downcast_ref::<NSHTTPURLResponse>())
+                .map_or(0, |r| r.statusCode());
+            let bytes = unsafe { data.as_ref() }.filter(|d| (200..300).contains(&status)
+                && (1..=524288).contains(&d.length())).map(|d| d.to_vec());
+            let site = site.clone();
+            crate::launcher::on_main(move || {
+                crate::launcher::with(|l| l.icon_loaded(site, bytes, fallback));
+            });
+        });
+        // SAFETY: the captured String is immutable and the session retains the block.
+        unsafe { self.session.dataTaskWithRequest_completionHandler(&request, &done) }.resume();
+    }
+
+    pub fn store(&mut self, site: &str, bytes: Option<Vec<u8>>, fallback: bool) -> Option<Retained<NSImage>> {
+        let slot = self.sites.get_mut(site)?;
+        let image = bytes.and_then(|data| NSImage::initWithData(NSImage::alloc(), &NSData::from_vec(data)));
+        if image.is_none() && !fallback {
+            self.fetch(site.into(), true);
+            return None;
+        }
+        *slot = (image.clone(), Instant::now());
+        image
     }
 }
 

@@ -1,116 +1,177 @@
-// The search index lives for one invocation. Keystrokes only rank local strings.
-use crate::browser::OpenTabs;
+//! One index. Tabs own their browser, windows own their app, and saved
+//! shortcuts are aliases for live results rather than extra rows.
+use crate::browser::{self, Tab};
 use crate::config::Config;
-use objc2::rc::Retained;
-use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace};
+use crate::windows::{self, OpenWindow};
+use objc2_app_kit::{NSApplicationActivationPolicy, NSWorkspace};
+use std::collections::HashSet;
+use std::path::PathBuf;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Target {
+    Page(usize),
     Running(i32),
     Window(usize),
-    Page(usize),
-    Configured(usize),
+    Saved(usize),
 }
 
-#[derive(Clone)]
+pub enum Icon { Site(String), App(i32), File(PathBuf), Generic }
+
 pub struct Entry {
-    pub site: Option<String>,
     pub title: String,
-    key: String,
-    url: String,
     pub detail: String,
     pub target: Target,
-    pub app: Option<Retained<NSRunningApplication>>,
+    pub icon: Icon,
+    key: String,
+    aliases: Vec<String>,
+    site: Option<String>,
 }
 
 impl Entry {
-    fn new(title: &str, url: &str, detail: String, target: Target) -> Self {
-        Self {
-            site: None,
-            title: title.replace(['\n', '\r', '\t'], " "),
-            key: title.to_lowercase(),
-            url: url.to_lowercase(),
-            detail,
-            target,
-            app: None,
-        }
+    pub fn configured_address(&self) -> bool {
+        self.site.is_some() && !self.aliases.is_empty()
+    }
+
+    fn new(title: &str, detail: &str, target: Target, icon: Icon) -> Self {
+        Self { title: title.replace(['\n','\r','\t'], " "), key: title.to_lowercase(),
+            detail: detail.into(), target, icon, aliases: Vec::new(), site: None }
     }
 }
 
-pub fn apps(config: Option<&Config>) -> Vec<Entry> {
-    let mut entries = Vec::new();
-    let configured_apps = config.map_or(&[][..], |cfg| cfg.apps.as_slice());
-    let mut running = vec![false; configured_apps.len()];
-    for app in NSWorkspace::sharedWorkspace().runningApplications().iter() {
-        if app.activationPolicy() != NSApplicationActivationPolicy::Regular || app.isTerminated() {
-            continue;
+#[derive(Default)]
+struct App {
+    name: String,
+    bundle: String,
+    path: Option<PathBuf>,
+    pid: i32,
+    windows: Vec<(usize, String)>,
+}
+
+#[derive(Default)]
+pub struct Desktop {
+    apps: Vec<App>,
+    pub windows: Vec<OpenWindow>,
+    pub denied: bool,
+}
+
+impl Desktop {
+    pub fn current() -> Self {
+        let mut snapshot = Self::default();
+        for app in NSWorkspace::sharedWorkspace().runningApplications().iter() {
+            if app.activationPolicy() != NSApplicationActivationPolicy::Regular || app.isTerminated() { continue; }
+            let Some(name) = app.localizedName() else { continue };
+            snapshot.apps.push(App {
+                name: name.to_string(), pid: app.processIdentifier(),
+                bundle: app.bundleIdentifier().map(|s| s.to_string()).unwrap_or_default(),
+                path: app.bundleURL().and_then(|u| u.path()).map(|s| PathBuf::from(s.to_string())),
+                windows: vec![],
+            });
         }
-        let Some(name) = app.localizedName().map(|s| s.to_string()) else { continue };
-        let path = app.bundleURL().and_then(|u| u.path()).map(|s| s.to_string());
-        let mut detail = "App".to_string();
-        for (index, configured) in configured_apps.iter().enumerate() {
-            if configured.url.is_none() && configured.name.eq_ignore_ascii_case(&name)
-                && (configured.path.is_none() || configured.path.as_deref().and_then(|p| p.to_str()) == path.as_deref())
-            {
-                running[index] = true;
-                if let Some(key) = configured.hotkey { detail = key.to_string(); }
+        snapshot.apps.sort_by_cached_key(|a| a.name.to_lowercase());
+        snapshot
+    }
+
+    pub fn scan(&mut self, browser: &str) {
+        for app in &mut self.apps {
+            // Browser tabs are collected independently. Never enumerate their AX mirrors.
+            if app.bundle == browser { continue; }
+            match windows::list(app.pid, &app.name, app.bundle == "com.apple.finder") {
+                Ok(found) => for win in found {
+                    app.windows.push((self.windows.len(), win.title.clone()));
+                    self.windows.push(win);
+                },
+                Err(crate::ffi::kAXErrorAPIDisabled) => { self.denied = true; break; }
+                Err(_) => {}
             }
         }
-        let mut entry = Entry::new(&name, "", detail, Target::Running(app.processIdentifier()));
-        entry.app = Some(app);
-        entries.push(entry);
     }
-    entries.sort_by(|a, b| a.key.cmp(&b.key));
-    for (index, app) in configured_apps.iter().enumerate().filter(|(i, _)| !running[*i]) {
-        let kind = if app.url.is_some() { "Site" } else { "App" };
-        let detail = app.hotkey.map(|key| key.to_string()).unwrap_or_else(|| kind.into());
-        entries.push(Entry::new(&app.name, app.url.as_deref().unwrap_or(""), detail, Target::Configured(index)));
-    }
-    entries
 }
 
-pub fn window(title: &str, owner: &str, index: usize) -> Entry {
-    Entry::new(title, owner, owner.to_string(), Target::Window(index))
+fn favicon(url: &str) -> Icon {
+    crate::icons::origin(url).map(Icon::Site).unwrap_or(Icon::Generic)
 }
 
-pub fn switcher_order(entries: &[Entry]) -> Vec<usize> {
-    let mut rows: Vec<_> = (0..entries.len()).collect();
-    rows.sort_by_cached_key(|&i| {
-        let entry = &entries[i];
-        match entry.target {
-            Target::Page(_) => (false, String::new(), false),
-            Target::Window(_) => (true, entry.detail.to_lowercase(), true),
-            _ => (true, entry.key.clone(), false),
+pub fn build(desktop: &Desktop, tabs: &[Tab], config: &Config) -> Vec<Entry> {
+    let mut rows = vec![];
+    let mut seen = HashSet::new();
+    for (i, tab) in tabs.iter().enumerate() {
+        let title = if tab.title.trim().is_empty() { &tab.url } else { &tab.title };
+        if title.is_empty() || (!tab.url.is_empty() && !seen.insert(tab.url.as_str())) { continue; }
+        let mut row = Entry::new(title, "Tab", Target::Page(i), favicon(&tab.url));
+        row.site = Some(tab.url.clone());
+        rows.push(row);
+    }
+    let mut matched = vec![false; config.apps.len()];
+    for app in &desktop.apps {
+        let saved = config.apps.iter().enumerate().filter(|(_, a)| a.url.is_none() &&
+            (a.path.is_some() && a.path == app.path || a.name.eq_ignore_ascii_case(&app.name)));
+        let mut names = vec![app.name.to_lowercase()];
+        let mut shortcut = None;
+        for (i, saved) in saved {
+            matched[i] = true;
+            names.push(saved.name.to_lowercase());
+            shortcut = shortcut.or(saved.hotkey);
         }
-    });
+        let finder = app.bundle == "com.apple.finder";
+        if finder && app.windows.is_empty() { continue; }
+        if !tabs.is_empty() && (app.bundle == config.browser.id() || tabs.iter().any(|t| t.pid == app.pid)) { continue; }
+        if !finder && app.windows.len() <= 1 {
+            let detail = shortcut.map(|h| h.to_string()).unwrap_or_else(|| "App".into());
+            let mut row = Entry::new(&app.name, &detail, Target::Running(app.pid), Icon::App(app.pid));
+            if let Some((_, title)) = app.windows.first() { names.push(title.to_lowercase()); }
+            row.aliases = names;
+            rows.push(row);
+        } else {
+            for (index, title) in &app.windows {
+                let mut row = Entry::new(title, &app.name, Target::Window(*index), Icon::App(app.pid));
+                row.aliases = names.clone();
+                rows.push(row);
+            }
+        }
+    }
+    for (i, saved) in config.apps.iter().enumerate() {
+        if matched[i] { continue; }
+        let shortcut = saved.hotkey.map(|h| h.to_string());
+        let (kind, icon) = if let Some(url) = &saved.url {
+            if let Some(row) = rows.iter_mut().find(|r| r.site.as_ref().is_some_and(|u| browser::matches(u, url))) {
+                row.aliases.extend([saved.name.to_lowercase(), url.to_lowercase()]);
+                if let Some(key) = shortcut { row.detail = key; }
+                continue;
+            }
+            ("Site", favicon(url))
+        } else {
+            if saved.name.eq_ignore_ascii_case("finder") { continue; }
+            if !tabs.is_empty() && saved.name.eq_ignore_ascii_case(&config.browser.to_string()) { continue; }
+            ("App", saved.path.clone().map(Icon::File).unwrap_or(Icon::Generic))
+        };
+        let mut row = Entry::new(&saved.name, shortcut.as_deref().unwrap_or(kind), Target::Saved(i), icon);
+        row.site = saved.url.clone();
+        if let Some(url) = &saved.url { row.aliases.push(url.to_lowercase()); }
+        rows.push(row);
+    }
     rows
-}
-
-pub fn pages(tabs: &OpenTabs, show_icons: bool) -> impl Iterator<Item = Entry> + '_ {
-    tabs.tabs.iter().enumerate().map(move |(i, tab)| {
-        let mut entry = Entry::new(tab.label(), &tab.url, "Tab".into(), Target::Page(i));
-        if show_icons { entry.site = crate::icons::origin(&tab.url); }
-        entry
-    })
 }
 
 pub fn matches(entries: &[Entry], query: &str) -> Vec<usize> {
     let query = query.trim().to_lowercase();
-    let mut scored = Vec::new();
-    for (i, e) in entries.iter().enumerate() {
-        let score = if e.key == query { 0 }
-            else if e.key.starts_with(&query) { 1 }
-            else if e.key.split_whitespace().any(|w| w.starts_with(&query)) { 2 }
-            else if e.key.contains(&query) { 3 }
-            else if e.url.contains(&query) { 4 }
-            else if is_subsequence(&query, &e.key) { 5 }
-            else { continue };
-        // Prefer live destinations to saved shortcuts with equally good matches.
-        let source = match e.target { Target::Page(_) => 0, Target::Running(_) | Target::Window(_) => 1, Target::Configured(_) => 2 };
-        scored.push((score, source, i));
+    if query.is_empty() {
+        return entries.iter().enumerate().filter(|(_,e)| !matches!(e.target, Target::Saved(_))).map(|(i,_)| i).collect();
+    }
+    if query == "?" { return vec![]; }
+    let mut scored = vec![];
+    for (i,e) in entries.iter().enumerate() {
+        let best = std::iter::once(&e.key).chain(&e.aliases).filter_map(|key| {
+            Some(if *key == query { 0 }
+                else if key.starts_with(&query) { 1 }
+                else if key.split_whitespace().any(|w| w.starts_with(&query)) { 2 }
+                else if key.contains(&query) { 3 }
+                else if is_subsequence(&query, key) { 4 }
+                else { return None })
+        }).min();
+        if let Some(score) = best { scored.push((score, matches!(e.target, Target::Saved(_)), i)); }
     }
     scored.sort_unstable();
-    scored.into_iter().map(|(_, _, i)| i).collect()
+    scored.into_iter().map(|(_,_,i)| i).collect()
 }
 
 fn is_subsequence(needle: &str, text: &str) -> bool {
@@ -121,30 +182,43 @@ fn is_subsequence(needle: &str, text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn app(pid: i32, name: &str, bundle: &str, titles: &[&str]) -> App {
+        App { name: name.into(), bundle: bundle.into(), pid,
+            windows: titles.iter().enumerate().map(|(i,t)| (i,t.to_string())).collect(), path: None }
+    }
     #[test]
-    fn switcher_browses_apps_with_their_windows_and_finds_each_window() {
-        let entries = [
-            Entry::new("TextEdit", "", "App".into(), Target::Running(12)),
-            Entry::new("Finder", "", "App".into(), Target::Running(9)),
-            window("Receipt", "TextEdit", 0),
-            window("Downloads", "Finder", 1),
-            window("Letter", "TextEdit", 2),
-            Entry::new("Music", "https://example.org", "Tab".into(), Target::Page(0)),
-        ];
-        assert_eq!(switcher_order(&entries), [5, 1, 3, 0, 2, 4]);
+    fn one_row_per_destination_including_saved_aliases() {
+        let desktop = Desktop { apps: vec![
+            app(1, "ChatGPT", "com.openai.chat", &["Fix duplicate Nocast Spotlight results"]),
+            app(2, "Finder", "com.apple.finder", &[]),
+            app(3, "Safari", "com.apple.Safari", &["Home / X"]),
+        ], ..Desktop::default() };
+        let config = Config::parse("Safari\nFinder\nX https://x.com opt+x\nMail https://mail.example.org");
+        let tab = Tab::fixture(3, "Home / X", "https://x.com/home");
+        let rows = build(&desktop, &[tab.clone(), tab], &config);
+        let titles = |q| matches(&rows, q).into_iter().map(|i| rows[i].title.as_str()).collect::<Vec<_>>();
+        assert_eq!(titles(""), ["Home / X", "ChatGPT"]);
+        assert_eq!(titles("x.com"), ["Home / X"]);
+        assert_eq!(titles("spotlight"), ["ChatGPT"]);
+        assert!(titles("finder").is_empty());
+        assert!(titles("safari").is_empty());
+        assert_eq!(titles("mail"), ["Mail"]);
+        assert!(matches!(&rows[0].icon, Icon::Site(x) if x == "https://x.com"));
+        assert!(matches!(&rows[1].icon, Icon::App(1)));
     }
 
     #[test]
-    fn one_index_ranks_names_urls_and_live_destinations() {
-        let entries = [
-            Entry::new("Logic Pro", "", "App".into(), Target::Running(9)),
-            Entry::new("Notes", "", "App".into(), Target::Configured(0)),
-            Entry::new("Notes", "https://example.org", "Tab".into(), Target::Page(0)),
-        ];
-        assert_eq!(matches(&entries, ""), [2, 0, 1]);
-        assert_eq!(matches(&entries, "NOTES"), [2, 1]);
-        assert_eq!(matches(&entries, "example"), [2]);
-        assert_eq!(matches(&entries, "lgp"), [0]);
-        assert!(matches(&entries, "xyz").is_empty());
+    fn distinct_windows_and_pages_remain_selectable() {
+        let desktop = Desktop { apps: vec![
+            app(2, "Finder", "com.apple.finder", &["Downloads"]),
+            app(4, "TextEdit", "com.apple.TextEdit", &["One", "Two"]),
+        ], ..Desktop::default() };
+        let rows = build(&desktop, &[Tab::fixture(3,"Video","https://youtube.com/watch?v=1"),
+            Tab::fixture(3,"Video","https://youtube.com/watch?v=2")], &Config::default());
+        assert_eq!(matches(&rows, ""), [0,1,2,3,4]);
+        assert_eq!(matches(&rows, "finder"), [2]);
+        assert_eq!(matches(&rows, "textedit"), [3,4]);
+        assert_eq!(matches(&rows, "video"), [0,1]);
+        assert!(matches(&rows, "youtube.com").is_empty());
     }
 }

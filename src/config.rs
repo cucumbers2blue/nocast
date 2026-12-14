@@ -6,8 +6,6 @@
 //   full      opt+up         (also: left, right, next)
 //   browser   chrome         (websites in Chrome or Helium instead of Safari)
 //   youtube-search opt+cmd+y (the default; `youtube-search off` turns it off)
-//   go-to-url      opt+cmd+l (the default; `go-to-url off` turns it off)
-//   browser-tabs   opt+cmd+b (the default; `browser-tabs off` turns it off)
 
 use std::path::PathBuf;
 
@@ -32,12 +30,6 @@ Finder
 # Search YouTube in the browser. opt+cmd+y unless changed here (or: off).
 # youtube-search   opt+cmd+y
 
-# Open a web address in the configured browser. Use off to disable.
-# go-to-url       opt+cmd+l
-
-# Blue switcher for running apps, windows and browser tabs. opt+cmd+b unless changed here (or: off).
-# browser-tabs     opt+cmd+b
-
 full    opt+up
 left    opt+left
 right   opt+right
@@ -49,8 +41,6 @@ next    opt+cmd+up
 
 /// The YouTube search hotkey unless the config sets `youtube-search`.
 pub const YOUTUBE: &str = "opt+cmd+y";
-pub const GO_TO_URL: &str = "opt+cmd+l";
-pub const BROWSER_TABS: &str = "opt+cmd+b";
 
 pub const CMD: u64 = 0x100000;
 pub const OPT: u64 = 0x80000;
@@ -108,9 +98,7 @@ pub enum Action {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
     Apps,
-    Switcher,
     YouTube,
-    Url,
 }
 
 /// Where websites open: `browser safari` (the default), `browser chrome` or `browser helium`.
@@ -119,7 +107,7 @@ pub enum Browser {
     #[default]
     Safari,
     Chrome,
-    /// Chromium-based, same AppleScript as Chrome.
+    /// Chromium-based, same Apple Events as Chrome.
     Helium,
 }
 
@@ -134,9 +122,7 @@ pub struct App {
 #[derive(Default)]
 pub struct Config {
     pub launcher: Option<Hotkey>,
-    pub go_to_url: Option<Hotkey>,
     pub youtube: Option<Hotkey>,
-    pub browser_tabs: Option<Hotkey>,
     pub apps: Vec<App>,
     pub win: Vec<(Hotkey, Win)>,
     pub debug: bool,
@@ -144,15 +130,12 @@ pub struct Config {
 }
 
 impl Config {
-    // First match wins. Keep explicit app, window and legacy mode bindings
-    // ahead of Go to URL so an existing shortcut never silently changes action.
+    // First match wins. Explicit app and window bindings take priority.
     pub fn bindings(&self) -> impl Iterator<Item = (Hotkey, Action)> {
         self.launcher.into_iter().map(|k| (k, Action::Panel(Mode::Apps)))
             .chain(self.apps.iter().enumerate().filter_map(|(i, a)| Some((a.hotkey?, Action::App(i)))))
             .chain(self.win.iter().map(|&(k, w)| (k, Action::Win(w))))
             .chain(self.youtube.map(|k| (k, Action::Panel(Mode::YouTube))))
-            .chain(self.browser_tabs.map(|k| (k, Action::Panel(Mode::Switcher))))
-            .chain(self.go_to_url.map(|k| (k, Action::Panel(Mode::Url))))
     }
 
     pub fn lookup(&self, key: u16, mods: u64) -> Option<Action> {
@@ -162,9 +145,7 @@ impl Config {
 
     pub fn parse(text: &str) -> Config {
         let mut cfg = Config {
-            go_to_url: parse_hotkey(GO_TO_URL),
             youtube: parse_hotkey(YOUTUBE),
-            browser_tabs: parse_hotkey(BROWSER_TABS),
             ..Config::default()
         };
         for (n, raw) in text.lines().enumerate() {
@@ -187,13 +168,10 @@ impl Config {
                 }
                 continue;
             }
-            let mode_hotkey = match first.to_ascii_lowercase().as_str() {
-                "go-to-url" => Some(&mut cfg.go_to_url),
-                "youtube-search" => Some(&mut cfg.youtube),
-                "browser-tabs" => Some(&mut cfg.browser_tabs),
-                _ => None,
-            };
-            if let Some(hotkey) = mode_hotkey.filter(|_| !rest.trim().is_empty()) {
+            // Obsolete settings must not turn into apps with global hotkeys.
+            if matches!(first.to_ascii_lowercase().as_str(), "go-to-url" | "browser-tabs") { continue; }
+            if first.eq_ignore_ascii_case("youtube-search") && !rest.trim().is_empty() {
+                let hotkey = &mut cfg.youtube;
                 match rest.trim().to_ascii_lowercase().as_str() {
                     "off" | "none" => *hotkey = None,
                     r => match parse_hotkey(r) {
@@ -459,34 +437,12 @@ mod tests {
     }
 
     #[test]
-    fn url_and_switcher_shortcuts() {
-        let lookup = |text: &str, key: &str| {
-            let h = parse_hotkey(key).unwrap();
-            Config::parse(text).lookup(h.key, h.mods)
-        };
-        assert!(matches!(lookup(DEFAULT, "opt+cmd+l"), Some(Action::Panel(Mode::Url))));
-        assert!(matches!(lookup(DEFAULT, "opt+cmd+b"), Some(Action::Panel(Mode::Switcher))));
-        assert!(matches!(lookup("Go-To-URL ctrl+opt+g", "ctrl+opt+g"), Some(Action::Panel(Mode::Url))));
-        assert!(lookup("go-to-url off", "opt+cmd+l").is_none());
-        assert!(matches!(lookup("browser-tabs opt+cmd+l", "opt+cmd+l"), Some(Action::Panel(Mode::Switcher))));
-        assert!(matches!(lookup("Site example.org opt+cmd+l", "opt+cmd+l"), Some(Action::App(0))));
-    }
-
-    #[test]
-    fn browser_tabs_hotkey() {
-        let default = parse_hotkey("opt+cmd+b").unwrap();
-        assert_eq!(Config::parse(DEFAULT).browser_tabs, Some(default));
-        assert!(matches!(Config::parse("").lookup(default.key, default.mods), Some(Action::Panel(Mode::Switcher))));
-
-        let custom = Config::parse("browser helium\nBrowser-Tabs ctrl+opt+b\n");
-        assert_eq!(custom.browser, Browser::Helium);
-        assert!(matches!(custom.lookup(default.key, CTRL | OPT), Some(Action::Panel(Mode::Switcher))));
-        assert!(custom.lookup(default.key, default.mods).is_none());
-        assert!(Config::parse("browser-tabs off").lookup(default.key, default.mods).is_none());
-        assert!(matches!(
-            Config::parse("Safari opt+cmd+b").lookup(default.key, default.mods),
-            Some(Action::App(0))
-        ));
+    fn retired_shortcuts_remain_free_even_with_legacy_config() {
+        for text in [DEFAULT, "browser-tabs opt+cmd+b\ngo-to-url opt+cmd+l"] {
+            let config = Config::parse(text);
+            for key in ["b","l"] { assert!(config.lookup(keycode(key).unwrap(), CMD | OPT).is_none()); }
+        }
+        assert!(Config::parse("browser-tabs opt+cmd+l").apps.is_empty());
     }
 
     #[test]

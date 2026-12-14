@@ -6,6 +6,7 @@
 mod log;
 mod browser;
 mod config;
+mod events;
 mod ffi;
 mod hotkeys;
 mod icons;
@@ -14,7 +15,7 @@ mod search;
 mod watch;
 mod windows;
 
-use config::{Action, Browser, Config};
+use config::{Action, Config};
 use objc2::{define_class, MainThreadMarker, MainThreadOnly};
 use objc2::runtime::ProtocolObject;
 use objc2_app_kit::NSApplicationDelegate;
@@ -43,6 +44,7 @@ fn reload_config() {
     }
     hotkeys::update(&cfg);
     CONFIG.set(cfg);
+    launcher::with(|l| l.config_changed());
 }
 
 // ---- actions (main thread) ----
@@ -66,7 +68,7 @@ pub fn open_app(i: usize, toggle: bool) {
     else {
         return;
     };
-    debug!("open {name}: {}", url.clone().or_else(|| path.as_ref().map(|p| p.display().to_string())).unwrap_or("not found, trying open -a".into()));
+    debug!("open {name}: {}", url.clone().or_else(|| path.as_ref().map(|p| p.display().to_string())).unwrap_or("resolving by name".into()));
     if let Some(url) = url {
         browser::open(&url, with_config(|c| c.browser));
         return;
@@ -96,32 +98,36 @@ pub fn open_app(i: usize, toggle: bool) {
     ws.openApplicationAtURL_configuration_completionHandler(&url, &NSWorkspaceOpenConfiguration::configuration(), Some(&done));
 }
 
+fn activate(pid: i32) {
+    if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
+        if app.isHidden() { app.unhide(); }
+        #[allow(deprecated)]
+        app.activateWithOptions(objc2_app_kit::NSApplicationActivationOptions::ActivateIgnoringOtherApps);
+    }
+}
+
 fn open_by_name(name: String) {
-    std::thread::spawn(move || {
-        match std::process::Command::new("/usr/bin/open").args(["-a", &name]).output() {
-            Ok(out) if !out.status.success() => {
-                log!("open -a {name}: {}", String::from_utf8_lossy(&out.stderr).trim())
-            }
-            Err(e) => log!("open -a {name}: {e}"),
-            _ => {}
-        }
+    launcher::on_main(move || {
+        let ws = NSWorkspace::sharedWorkspace();
+        #[allow(deprecated)]
+        if let Some(path) = ws.fullPathForApplication(&NSString::from_str(&name)) {
+            ws.openApplicationAtURL_configuration_completionHandler(
+                &NSURL::fileURLWithPath(&path), &NSWorkspaceOpenConfiguration::configuration(), None);
+        } else { log!("app not found: {name}"); }
     });
 }
 
-/// Opens the config file in the default text editor. Creates it first if it's missing.
+/// Use the user's plain-text editor, even if .conf is associated with another app.
 pub fn open_config() {
     let path = config::ensure();
-    let path_str = path.to_string_lossy().to_string();
-    debug!("open config: {path_str}");
-    std::thread::spawn(move || {
-        match std::process::Command::new("/usr/bin/open").args(["-t", &path_str]).output() {
-            Ok(out) if !out.status.success() => {
-                log!("open -t {path_str}: {}", String::from_utf8_lossy(&out.stderr).trim())
-            }
-            Err(e) => log!("open -t {path_str}: {e}"),
-            _ => {}
-        }
-    });
+    let file = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+    let txt = NSURL::fileURLWithPath(&NSString::from_str(&path.with_extension("txt").to_string_lossy()));
+    let ws = NSWorkspace::sharedWorkspace();
+    if let Some(editor) = ws.URLForApplicationToOpenURL(&txt)
+        .or_else(|| ws.URLForApplicationWithBundleIdentifier(&NSString::from_str("com.apple.TextEdit"))) {
+        ws.openURLs_withApplicationAtURL_configuration_completionHandler(
+            &objc2_foundation::NSArray::from_slice(&[&*file]), &editor, &NSWorkspaceOpenConfiguration::configuration(), None);
+    }
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -148,23 +154,6 @@ define_class!(
 
 fn main() {
     let mtm = MainThreadMarker::new().expect("main thread");
-    // NSAppleScript requires a main thread. Enumerate tabs in a short-lived
-    // copy of this executable so a busy browser cannot block the search panel.
-    if let Some(arg) = std::env::args().nth(1)
-        && matches!(arg.as_str(), "--list-tabs" | "--cached-tabs")
-    {
-        let browser = match std::env::args().nth(2).as_deref() {
-            Some("Safari") => Browser::Safari,
-            Some("Google Chrome") => Browser::Chrome,
-            Some("Helium") => Browser::Helium,
-            _ => std::process::exit(2),
-        };
-        let tabs = browser::open_tabs(browser, arg == "--list-tabs");
-        if serde_json::to_writer(std::io::stdout().lock(), &tabs).is_err() {
-            std::process::exit(1);
-        }
-        return;
-    }
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory); // no Dock icon
     let delegate: objc2::rc::Retained<AppDelegate> = unsafe { objc2::msg_send![AppDelegate::alloc(mtm), init] };
@@ -173,7 +162,6 @@ fn main() {
 
     if hotkeys::init() {
         reload_config();
-        launcher::with(|l| l.refresh_switcher(false));
         log!(
             "nocast {} started ({} global hotkeys registered)",
             option_env!("NOCAST_VERSION").unwrap_or("dev"),

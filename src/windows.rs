@@ -83,7 +83,18 @@ pub struct OpenWindow {
 // The scanner transfers sole ownership to the UI thread before it can be used.
 unsafe impl Send for OpenWindow {}
 
-pub fn list(pid: i32, owner: &str) -> Result<Vec<OpenWindow>, i32> {
+fn attribute(element: AXUIElementRef, key: &str) -> Option<String> {
+    let value = copy_attr(element, key)?;
+    if unsafe { CFGetTypeID(value.0) != CFStringGetTypeID() } { return None; }
+    // CFString and NSString are toll-free bridged.
+    Some(unsafe { &*value.0.cast::<NSString>() }.to_string())
+}
+
+fn finder_window(role: &str, title: &str) -> bool {
+    role == "AXStandardWindow" && !title.trim().is_empty()
+}
+
+pub fn list(pid: i32, owner: &str, finder: bool) -> Result<Vec<OpenWindow>, i32> {
     let app = Cf(unsafe { AXUIElementCreateApplication(pid) });
     unsafe { AXUIElementSetMessagingTimeout(app.0, 0.35) };
     let list = read_attr(app.0, "AXWindows")?;
@@ -93,12 +104,12 @@ pub fn list(pid: i32, owner: &str) -> Result<Vec<OpenWindow>, i32> {
         // AXWindows contains AXUIElements. Retain this one past the array's lifetime.
         let element = Cf(unsafe { CFRetain(CFArrayGetValueAtIndex(list.0, index)) });
         unsafe { AXUIElementSetMessagingTimeout(element.0, 0.35) };
-        let title = copy_attr(element.0, "AXTitle").and_then(|title| {
-            if unsafe { CFGetTypeID(title.0) != CFStringGetTypeID() } { return None; }
-            // CFString and NSString are toll-free bridged.
-            Some(unsafe { &*title.0.cast::<NSString>() }.to_string())
-        }).filter(|s| !s.trim().is_empty())
-          .unwrap_or_else(|| format!("{owner} window {}", index + 1));
+        let mut title = attribute(element.0, "AXTitle").unwrap_or_default();
+        // Finder includes its desktop in AXWindows, even with no folders open.
+        if finder && !finder_window(&attribute(element.0, "AXSubrole").unwrap_or_default(), &title) {
+            continue;
+        }
+        if title.trim().is_empty() { title = format!("{owner} window {}", index+1); }
         windows.push(OpenWindow { element, pid, title });
     }
     Ok(windows)
@@ -238,6 +249,13 @@ mod tests {
 
     const A: Rect = Rect { x: 0.0, y: 25.0, w: 1512.0, h: 920.0 };
     const B: Rect = Rect { x: 1512.0, y: -200.0, w: 2560.0, h: 1415.0 };
+
+    #[test]
+    fn finder_needs_a_real_window() {
+        assert!(!finder_window("AXStandardWindow", ""));
+        assert!(!finder_window("AXUnknown", "Desktop"));
+        assert!(finder_window("AXStandardWindow", "Documents"));
+    }
 
     #[test]
     fn halves_and_full() {
