@@ -26,7 +26,7 @@ pub struct Entry {
 impl Entry {
     fn new(title: &str, url: &str, detail: String, target: Target) -> Self {
         Self {
-            site: if matches!(target, Target::Page(_)) { crate::icons::origin(url) } else { None },
+            site: None,
             title: title.replace(['\n', '\r', '\t'], " "),
             key: title.to_lowercase(),
             url: url.to_lowercase(),
@@ -86,8 +86,12 @@ pub fn switcher_order(entries: &[Entry]) -> Vec<usize> {
     rows
 }
 
-pub fn pages(tabs: &OpenTabs) -> impl Iterator<Item = Entry> + '_ {
-    tabs.tabs.iter().enumerate().map(|(i, tab)| Entry::new(tab.label(), &tab.url, "Tab".into(), Target::Page(i)))
+pub fn pages(tabs: &OpenTabs, show_icons: bool) -> impl Iterator<Item = Entry> + '_ {
+    tabs.tabs.iter().enumerate().map(move |(i, tab)| {
+        let mut entry = Entry::new(tab.label(), &tab.url, "Tab".into(), Target::Page(i));
+        if show_icons { entry.site = crate::icons::origin(&tab.url); }
+        entry
+    })
 }
 
 pub fn matches(entries: &[Entry], query: &str) -> Vec<usize> {

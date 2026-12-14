@@ -5,7 +5,8 @@ use crate::config::Browser;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{msg_send, AnyThread};
-use objc2_app_kit::{NSRunningApplication, NSWorkspace};
+use objc2_app_kit::{NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
+use objc2_foundation::{NSArray, NSError, NSURL, NSURLComponents};
 use objc2_foundation::{NSAppleEventDescriptor, NSAppleScript, NSDictionary, NSNumber, NSString};
 
 impl Browser {
@@ -31,6 +32,56 @@ impl std::fmt::Display for Browser {
 
 pub fn open(url: &str, b: Browser) {
     go(url, None, b);
+}
+
+/// The URL bar is for web navigation only. Do not pass user input to a shell,
+/// AppleScript, or arbitrary macOS URL handlers.
+fn web_url(input: &str) -> Option<Retained<NSURL>> {
+    let input = input.trim();
+    if input.is_empty() || input.contains('\\') || input.chars().any(char::is_control) {
+        return None;
+    }
+    let explicit = input.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+        || input.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://"));
+    let raw = if explicit { input.to_owned() } else { format!("https://{input}") };
+    let authority = raw.split_once("://")?.1.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.ends_with(':') || authority.contains(['@', '%'])
+        || authority.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let parts = NSURLComponents::componentsWithString(&NSString::from_str(&raw))?;
+    let host = parts.host()?.to_string();
+    if host.is_empty() || host.starts_with('.') || host.contains("..")
+        || parts.port().is_some_and(|p| !(1..=65535).contains(&p.integerValue())) {
+        return None;
+    }
+    // A plain word is usually unfinished. Explicit URLs can name intranet hosts.
+    let local = host.eq_ignore_ascii_case("localhost")
+        || host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    if !explicit {
+        if !local && !host.contains('.') && !host.contains(':') { return None; }
+        if local { parts.setScheme(Some(&NSString::from_str("http"))); }
+    }
+    parts.URL()
+}
+
+/// Ask Launch Services to open exactly this address, without enumerating tabs.
+pub fn go_to_url(input: &str, browser: Browser) -> bool {
+    let Some(url) = web_url(input) else { return false };
+    let ws = NSWorkspace::sharedWorkspace();
+    let Some(app) = ws.URLForApplicationWithBundleIdentifier(&NSString::from_str(browser.id())) else {
+        log!("{browser} not found");
+        return false;
+    };
+    let done = block2::RcBlock::new(move |_: *mut NSRunningApplication, err: *mut NSError| {
+        if let Some(err) = unsafe { err.as_ref() } {
+            log!("could not open address in {browser} (error {})", err.code());
+        }
+    });
+    ws.openURLs_withApplicationAtURL_configuration_completionHandler(
+        &NSArray::from_slice(&[&*url]), &app, &NSWorkspaceOpenConfiguration::configuration(), Some(&done),
+    );
+    true
 }
 
 /// YouTube search: load the results in an open youtube.com tab (the front one if it is
@@ -504,6 +555,33 @@ fn normalize(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_addresses_preserve_paths_queries_and_fragments() {
+        for (input, expected) in [
+            (" example.org/Doc?a=b+c&n=1#Part ", "https://example.org/Doc?a=b+c&n=1#Part"),
+            ("http://example.org:8080/a%20b", "http://example.org:8080/a%20b"),
+            ("localhost:3000/dev", "http://localhost:3000/dev"),
+            ("127.0.0.1:8000", "http://127.0.0.1:8000"),
+            ("[::1]:3000/a", "http://[::1]:3000/a"),
+            ("https://localhost:9443", "https://localhost:9443"),
+            ("https://server/path", "https://server/path"),
+        ] {
+            assert_eq!(web_url(input).unwrap().absoluteString().unwrap().to_string(), expected);
+        }
+        assert!(web_url("HTTPS://EXAMPLE.ORG").is_some());
+        assert!(web_url("example.org/a?next=https://other.org").is_some());
+    }
+
+    #[test]
+    fn rejects_invalid_addresses_and_non_web_schemes() {
+        for input in ["", "   ", "two words", "incomplete", "https://", "https:///a", "file:///tmp",
+            "javascript:alert(1)", "data:text/html,hi", "mailto:a@example.org", "ftp://a.example",
+            "https://a.example:65536", "a.example:abc", "a.example:", "https://a.example\nother",
+            "a..example", "https://user:secret@a.example", "https://a.example\\b"] {
+            assert!(web_url(input).is_none(), "{input:?}");
+        }
+    }
 
     #[test]
     fn chromium_tab_selection_resolves_the_id_before_setting_the_index() {

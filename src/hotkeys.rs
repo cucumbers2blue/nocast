@@ -78,7 +78,7 @@ pub fn init() -> bool {
 }
 
 pub fn update(config: &Config) {
-    let keys: Vec<_> = config.hotkeys().collect();
+    let keys: Vec<_> = config.bindings().map(|(key, _)| key).collect();
     REGISTRATIONS.with_borrow_mut(|registrations| {
         registrations.retain(|entry| {
             if keys.contains(&entry.key) {

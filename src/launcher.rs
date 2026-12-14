@@ -1,5 +1,5 @@
 use crate::browser::{OpenTabs, TabAction};
-use crate::config::Browser;
+use crate::config::{Action, Browser, Mode};
 use crate::search::{self, Entry, Target};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -27,6 +27,7 @@ fn corner_radius() -> f64 {
 pub struct Launcher {
     panel: Retained<NSPanel>,
     query_label: Retained<NSTextField>,
+    input: Retained<NSTextField>,
     mode_border: Retained<NSBox>,
     tab_list: Retained<NSView>,
     loading: Cell<Option<Browser>>,
@@ -43,24 +44,37 @@ pub struct Launcher {
     _observers: RefCell<Vec<Retained<AnyObject>>>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub enum Mode {
-    Apps,
-    Switcher,
-    YouTube,
-}
-
 #[derive(Clone, Default)]
 struct State {
     query: String,
     sel: usize,
     matches: Vec<usize>,
     browser: Browser,
-    entries: Vec<Entry>,
+    entries: Rc<Vec<Entry>>,
     navigated: bool,
     browsing: bool,
     windows: Rc<Vec<crate::windows::OpenWindow>>,
     browser_tabs: Option<Rc<OpenTabs>>,
+}
+
+impl State {
+    // Re-score only on edits and data changes, never while moving the highlight.
+    fn rank_apps(&mut self) {
+        self.matches = if is_config_query(&self.query) { vec![] }
+            else { search::matches(&self.entries, &self.query) };
+    }
+
+    fn visible(&self) -> &[usize] {
+        if self.query.is_empty() && !self.browsing { return &[]; }
+        let start = self.sel.saturating_sub(TAB_ROWS - 1);
+        &self.matches[start..(start + TAB_ROWS).min(self.matches.len())]
+    }
+
+    fn edit(&mut self) {
+        self.sel = 0;
+        self.navigated = false;
+        self.rank_apps();
+    }
 }
 
 thread_local! {
@@ -157,7 +171,20 @@ pub fn init(mtm: MainThreadMarker) {
     mode_border.setHidden(true);
     content.addSubview(&mode_border);
 
+    // A native field handles text editing, selection and long addresses. Place
+    // it above the decorative border so clicks reach the field editor.
+    let input = NSTextField::textFieldWithString(&NSString::new(), mtm);
+    input.setBezeled(false);
+    input.setBordered(false);
+    input.setDrawsBackground(false);
+    input.setUsesSingleLineMode(true);
+    input.setFocusRingType(NSFocusRingType::None);
+    input.setFont(Some(&NSFont::systemFontOfSize_weight(FONT, unsafe { NSFontWeightLight })));
+    input.setHidden(true);
+    content.addSubview(&input);
+
     let launcher = Launcher {
+        input,
         panel,
         query_label,
         mode_border,
@@ -212,11 +239,7 @@ pub fn with<R>(f: impl FnOnce(&Launcher) -> R) -> Option<R> {
 
 /// Deliver one completed background operation through the main AppKit queue.
 pub fn on_main(f: impl FnOnce() + Send + 'static) {
-    let task = std::sync::Mutex::new(Some(f));
-    let block = block2::RcBlock::new(move || {
-        if let Some(f) = task.lock().unwrap().take() { f(); }
-    });
-    unsafe { NSOperationQueue::mainQueue().addOperationWithBlock(&block); }
+    dispatch2::DispatchQueue::main().exec_async(f);
 }
 
 fn read_pages(browser: Browser, prompt: bool) -> Option<OpenTabs> {
@@ -236,17 +259,54 @@ impl Launcher {
     fn show(&self, mode: Mode) {
         self.mode.set(mode);
         let browser = crate::with_config(|c| c.browser);
-        let state = match mode {
-            Mode::Switcher => self.switch_cache.borrow().as_ref().filter(|s| s.browser == browser).cloned()
-                .unwrap_or_else(|| State { browser, browsing: true, entries: search::apps(None), ..State::default() }),
-            Mode::Apps => State { browser, entries: crate::with_config(|cfg| search::apps(Some(cfg))), ..State::default() },
-            Mode::YouTube => State::default(),
+        self.panel.makeFirstResponder(None);
+        self.input.setStringValue(&NSString::new());
+        let prompt = match mode {
+            Mode::Url => Some("Go to URL"),
+            Mode::YouTube => Some("Search YouTube"),
+            _ => None,
         };
-        *self.state.borrow_mut() = state;
+        self.input.setHidden(prompt.is_none());
         self.mode_border.setHidden(mode == Mode::Apps);
-        let border = if mode == Mode::Switcher { NSColor::systemBlueColor() } else { NSColor::systemRedColor() };
-        self.mode_border.setBorderColor(&border);
-        self.render();
+        self.mode_border.setShadow(None);
+        match mode {
+            Mode::Url => {
+                let green = NSColor::systemGreenColor();
+                let glow = NSShadow::new();
+                glow.setShadowColor(Some(&green.colorWithAlphaComponent(0.95)));
+                glow.setShadowOffset(NSSize::new(0.0, 0.0));
+                glow.setShadowBlurRadius(7.0);
+                self.mode_border.setBorderColor(&green);
+                self.mode_border.setShadow(Some(&glow));
+            }
+            Mode::YouTube => self.mode_border.setBorderColor(&NSColor::systemRedColor()),
+            Mode::Switcher => self.mode_border.setBorderColor(&NSColor::systemBlueColor()),
+            Mode::Apps => {}
+        }
+        if let Some(prompt) = prompt {
+            // No tab enumeration, ranking or list layout for either input bar.
+            self.set_height(H);
+            self.query_label.setHidden(true);
+            self.tab_list.setHidden(true);
+            self.input.setPlaceholderString(Some(&NSString::from_str(prompt)));
+            center_label(&self.input, 18.0, W - 36.0, H / 2.0);
+        } else {
+            let state = if mode == Mode::Switcher {
+                self.switch_cache.borrow().as_ref().filter(|s| s.browser == browser).cloned()
+                    .unwrap_or_else(|| {
+                        let entries = search::apps(None);
+                        let matches = search::switcher_order(&entries);
+                        State { browser, browsing: true, matches, entries: Rc::new(entries), ..State::default() }
+                    })
+            } else {
+                let entries = crate::with_config(|cfg| search::apps(Some(cfg)));
+                let mut state = State { browser, entries: Rc::new(entries), ..State::default() };
+                state.rank_apps();
+                state
+            };
+            *self.state.borrow_mut() = state;
+            self.render();
+        }
         let mtm = self.panel.mtm();
         let mouse = NSEvent::mouseLocation();
         let screens = NSScreen::screens(mtm);
@@ -267,6 +327,19 @@ impl Launcher {
         }
         self.shown.set(true);
         self.panel.makeKeyAndOrderFront(None);
+        if prompt.is_some() {
+            self.panel.makeFirstResponder(Some(&self.input));
+            // macOS smart punctuation can silently change a pasted or typed URL.
+            if let Some(editor) = self.input.currentEditor()
+                && let Some(view) = editor.downcast_ref::<NSTextView>()
+            {
+                view.setAutomaticQuoteSubstitutionEnabled(false);
+                view.setAutomaticDashSubstitutionEnabled(false);
+                view.setAutomaticTextReplacementEnabled(false);
+                view.setAutomaticSpellingCorrectionEnabled(false);
+                view.setContinuousSpellCheckingEnabled(false);
+            }
+        }
         if mode == Mode::Switcher { self.refresh_switcher(true); }
         if mode == Mode::Apps { self.load_pages(browser); }
     }
@@ -284,6 +357,8 @@ impl Launcher {
     pub fn hide(&self) {
         if self.shown.replace(false) {
             self.panel.orderOut(None);
+            self.panel.makeFirstResponder(None);
+            self.input.setStringValue(&NSString::new());
         }
     }
 
@@ -294,13 +369,16 @@ impl Launcher {
         }
         let flags = ev.modifierFlags();
         // Some input sources deliver shortcuts directly to the key panel.
-        // Dispatch the two panel shortcuts just as the global handler does.
+        // Dispatch panel shortcuts just as the global handler does.
         let mods = flags.bits() as u64 & (crate::config::CMD | crate::config::OPT | crate::config::SHIFT | crate::config::CTRL);
-        if let Some(action @ (crate::config::Action::Launcher | crate::config::Action::BrowserTabs)) =
+        if mods != 0 && let Some(action @ Action::Panel(_)) =
             crate::with_config(|cfg| cfg.lookup(ev.keyCode(), mods))
         {
             if !ev.isARepeat() { crate::run_action(action); }
             return true;
+        }
+        if matches!(self.mode.get(), Mode::Url | Mode::YouTube) {
+            return self.input_key(ev, mods);
         }
         if self.mode.get() == Mode::Switcher {
             if mods == crate::config::OPT && ev.keyCode() == 51 {
@@ -330,8 +408,7 @@ impl Launcher {
             51 => {                                  // delete
                 let mut s = self.state.borrow_mut();
                 if flags.contains(NSEventModifierFlags::Command) { s.query.clear() } else { s.query.pop(); }
-                s.sel = 0;
-                s.navigated = false;
+                s.edit();
                 drop(s);
                 self.render();
             }
@@ -344,8 +421,7 @@ impl Launcher {
                 if !typed.is_empty() {
                     let mut s = self.state.borrow_mut();
                     s.query.push_str(&typed);
-                    s.sel = 0;
-                    s.navigated = false;
+                    s.edit();
                     drop(s);
                     self.render();
                 }
@@ -354,12 +430,48 @@ impl Launcher {
         true
     }
 
-    fn ranked(&self, state: &State) -> Vec<usize> {
-        if self.mode.get() == Mode::Switcher {
-            search::switcher_order(&state.entries)
-        } else {
-            search::matches(&state.entries, &state.query)
+    fn input_key(&self, ev: &NSEvent, mods: u64) -> bool {
+        let Some(editor) = self.input.currentEditor() else {
+            if ev.keyCode() == 53 { self.hide(); return true; }
+            return false;
+        };
+        // Accessory apps have no Edit menu to dispatch the standard shortcuts.
+        if mods == crate::config::CMD {
+            // SAFETY: these standard editing actions accept a nil sender.
+            unsafe {
+                match ev.keyCode() {
+                    0 => editor.selectAll(None),
+                    7 => editor.cut(None),
+                    8 => editor.copy(None),
+                    9 => editor.paste(None),
+                    _ => return false,
+                }
+            }
+            return true;
         }
+        if let Some(view) = editor.downcast_ref::<NSTextView>()
+            && NSTextInputClient::hasMarkedText(view) { return false; }
+        match ev.keyCode() {
+            53 => self.hide(),
+            48 => {} // Keep focus in this single-field panel.
+            36 | 76 => {
+                let text = editor.string().to_string();
+                let text = text.trim();
+                let browser = crate::with_config(|c| c.browser);
+                if text.is_empty() {
+                    self.hide();
+                } else if self.mode.get() == Mode::YouTube {
+                    self.hide();
+                    crate::browser::search_youtube(text, browser);
+                } else if crate::browser::go_to_url(text, browser) {
+                    self.hide();
+                } else {
+                    NSBeep();
+                }
+            }
+            _ => return false,
+        }
+        true
     }
 
     // Publish a complete snapshot in one step. Reopening uses the previous snapshot
@@ -394,9 +506,9 @@ impl Launcher {
                     l.refreshing.set(None);
                     let present = l.shown.get() && l.mode.get() == Mode::Switcher && l.state.borrow().browser == browser;
                     let retry = present && !prompt && tabs.is_none();
-                    if let Some(tabs) = &tabs { entries.extend(search::pages(tabs)); }
+                    if let Some(tabs) = &tabs { entries.extend(search::pages(tabs, true)); }
                     let matches = search::switcher_order(&entries);
-                    let mut snapshot = State { browser, entries, matches, browsing: true, browser_tabs: tabs.map(Rc::new),
+                    let mut snapshot = State { browser, entries: Rc::new(entries), matches, browsing: true, browser_tabs: tabs.map(Rc::new),
                         windows: Rc::new(windows), ..State::default() };
                     if present && !l.state.borrow().navigated {
                         snapshot.sel = l.state.borrow().sel.min(snapshot.matches.len().saturating_sub(1));
@@ -413,44 +525,42 @@ impl Launcher {
     }
 
     pub fn icon_loaded(&self, site: String, data: Option<Vec<u8>>) {
-        self.icons.borrow_mut().store(site, data);
-        if self.shown.get() && self.mode.get() == Mode::Switcher { self.render(); }
+        let mut icons = self.icons.borrow_mut();
+        let image = icons.store(site.clone(), data);
+        if !self.shown.get() || self.mode.get() != Mode::Switcher { return; }
+        let state = self.state.borrow();
+        for (&index, (_, _, icon)) in state.visible().iter().zip(&self.tab_rows) {
+            if state.entries[index].site.as_ref() == Some(&site) {
+                icon.setImage(image.as_deref());
+            }
+        }
     }
 
     fn load_pages(&self, browser: Browser) {
         if self.loading.get() == Some(browser) { return; }
         self.loading.set(Some(browser));
-        let (send, receive) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let tabs = read_pages(browser, true);
-            let _ = send.send(tabs);
+            on_main(move || { with(|l| l.pages_loaded(browser, tabs)); });
         });
-        let poll = block2::RcBlock::new(move |timer: NonNull<NSTimer>| {
-            use std::sync::mpsc::TryRecvError;
-            let tabs = match receive.try_recv() {
-                Ok(tabs) => tabs,
-                Err(TryRecvError::Empty) => return,
-                Err(TryRecvError::Disconnected) => None,
-            };
-            unsafe { timer.as_ref().invalidate(); }
-            with(|l| {
-                if l.loading.get() != Some(browser) { return; }
-                l.loading.set(None);
-                if !l.shown.get() || l.mode.get() != Mode::Apps { return; }
-                let mut s = l.state.borrow_mut();
-                if s.browser != browser { return; }
-                let selected = s.navigated.then(|| s.matches.get(s.sel).copied()).flatten()
-                    .map(|index| s.entries[index].target);
-                s.entries.retain(|entry| !matches!(entry.target, Target::Page(_)));
-                if let Some(tabs) = &tabs { s.entries.extend(search::pages(tabs)); }
-                s.browser_tabs = tabs.map(Rc::new);
-                s.matches = l.ranked(&s);
-                s.sel = selected.and_then(|t| s.matches.iter().position(|i| s.entries[*i].target == t)).unwrap_or(0);
-                drop(s);
-                l.render();
-            });
-        });
-        unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.025, true, &poll); }
+    }
+
+    fn pages_loaded(&self, browser: Browser, tabs: Option<OpenTabs>) {
+        if self.loading.get() != Some(browser) { return; }
+        self.loading.set(None);
+        if !self.shown.get() || self.mode.get() != Mode::Apps { return; }
+        let mut s = self.state.borrow_mut();
+        if s.browser != browser { return; }
+        let selected = s.navigated.then(|| s.matches.get(s.sel).copied()).flatten()
+            .map(|index| s.entries[index].target);
+        let entries = Rc::make_mut(&mut s.entries);
+        entries.retain(|entry| !matches!(entry.target, Target::Page(_)));
+        if let Some(tabs) = &tabs { entries.extend(search::pages(tabs, false)); }
+        s.browser_tabs = tabs.map(Rc::new);
+        s.rank_apps();
+        s.sel = selected.and_then(|t| s.matches.iter().position(|i| s.entries[*i].target == t)).unwrap_or(0);
+        drop(s);
+        self.render();
     }
 
     fn invalidate_switcher(&self) {
@@ -503,7 +613,7 @@ impl Launcher {
             self.invalidate_switcher();
             let mut s = self.state.borrow_mut();
             if success && action == TabAction::Close {
-                s.entries.retain(|entry| entry.target != Target::Page(i));
+                Rc::make_mut(&mut s.entries).retain(|entry| entry.target != Target::Page(i));
                 s.matches = search::switcher_order(&s.entries);
             }
             s.navigated = false;
@@ -530,15 +640,6 @@ impl Launcher {
     }
 
     fn launch_selected(&self) {
-        if self.mode.get() == Mode::YouTube {
-            let query = self.state.borrow().query.trim().to_string();
-            self.hide();
-            debug!("youtube: return pressed, query {query:?}");
-            if !query.is_empty() {
-                crate::browser::search_youtube(&query, crate::with_config(|c| c.browser));
-            }
-            return;
-        }
         if self.mode.get() == Mode::Apps && is_config_query(&self.state.borrow().query) {
             self.hide();
             debug!("launcher: open config");
@@ -570,16 +671,11 @@ impl Launcher {
 
     fn render(&self) {
         let mut s = self.state.borrow_mut();
-        let youtube = self.mode.get() == Mode::YouTube;
         let switcher = self.mode.get() == Mode::Switcher;
         let config = self.mode.get() == Mode::Apps && is_config_query(&s.query);
-        if !switcher { s.matches = if youtube || config { vec![] } else { self.ranked(&s) }; }
-        else if s.matches.is_empty() && !s.entries.is_empty() { s.matches = search::switcher_order(&s.entries); }
         s.sel = s.sel.min(s.matches.len().saturating_sub(1));
-        let start = s.sel.saturating_sub(TAB_ROWS - 1);
-        let visible = if s.query.is_empty() && !s.browsing { &[][..] }
-            else { &s.matches[start..(start + TAB_ROWS).min(s.matches.len())] };
-        let empty = !youtube && !config && visible.is_empty() && (switcher || !s.query.is_empty());
+        let visible = s.visible();
+        let empty = !config && visible.is_empty() && (switcher || !s.query.is_empty());
         let rows = visible.len() + usize::from(empty);
         let boundary = if switcher { visible.windows(2).position(|pair|
             matches!(s.entries[pair[0]].target, Target::Page(_)) && !matches!(s.entries[pair[1]].target, Target::Page(_))
@@ -624,7 +720,7 @@ impl Launcher {
                 }
                 kind.setStringValue(&NSString::from_str(&entry.detail));
                 center_label(kind, right, TAB_SHORTCUT_WIDTH, center);
-                if start + i == s.sel {
+                if i == s.sel.min(TAB_ROWS - 1) {
                     self.tab_highlight.setFrame(NSRect::new(
                         NSPoint::new(TAB_INSET, y + 1.0), NSSize::new(W - 2.0 * TAB_INSET, TAB_ROW_HEIGHT - 2.0),
                     ));
@@ -634,7 +730,7 @@ impl Launcher {
         if switcher { return; }
         let font = NSFont::systemFontOfSize_weight(FONT, unsafe { NSFontWeightLight });
         let (text, color) = if s.query.is_empty() {
-            (if youtube { "Search YouTube" } else { "Search apps and pages" }, NSColor::tertiaryLabelColor())
+            ("Search apps and pages", NSColor::tertiaryLabelColor())
         } else { (s.query.as_str(), NSColor::labelColor()) };
         let label = NSMutableAttributedString::new();
         label.appendAttributedString(&styled(text, &color, &font));
@@ -671,6 +767,40 @@ fn styled(s: &str, color: &NSColor, font: &NSFont) -> Retained<NSAttributedStrin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edits_reset_selection_and_config_query_hides_matches() {
+        let mut state = State {
+            entries: Rc::new(vec![search::window("Travel notes", "Notes", 0), search::window("Tickets", "Mail", 1)]),
+            sel: 1, navigated: true, ..State::default()
+        };
+        state.query = "tickets".into();
+        state.edit();
+        assert_eq!(state.visible(), [1]);
+        assert!(!state.navigated);
+        assert_eq!(state.sel, 0);
+        state.query = "?".into();
+        state.edit();
+        assert!(state.matches.is_empty());
+        state.query.clear();
+        state.edit();
+        assert!(state.visible().is_empty());
+        state.browsing = true;
+        assert_eq!(state.visible(), [0, 1]);
+    }
+
+    #[test]
+    fn cached_switcher_shares_entries_and_scrolls_to_selection() {
+        let state = State {
+            entries: Rc::new((0..10).map(|i| search::window("Mail", "Mail", i)).collect()),
+            matches: (0..10).collect(), browsing: true, ..State::default()
+        };
+        let mut reopened = state.clone();
+        assert!(Rc::ptr_eq(&state.entries, &reopened.entries));
+        reopened.sel = 8;
+        assert_eq!(reopened.visible(), [2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(state.visible(), [0, 1, 2, 3, 4, 5, 6]);
+    }
 
     #[test]
     fn question_opens_config() {

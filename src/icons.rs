@@ -69,9 +69,10 @@ impl Icons {
         self.globe.clone()
     }
 
-    pub fn store(&mut self, site: String, bytes: Option<Vec<u8>>) {
+    pub fn store(&mut self, site: String, bytes: Option<Vec<u8>>) -> Option<Retained<NSImage>> {
         let image = bytes.and_then(|bytes| NSImage::initWithData(NSImage::alloc(), &NSData::from_vec(bytes)));
-        self.sites.insert(site, (image, Instant::now()));
+        self.sites.insert(site, (image.clone(), Instant::now()));
+        image.or_else(|| self.globe.clone())
     }
 }
 

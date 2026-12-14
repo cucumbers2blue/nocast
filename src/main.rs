@@ -11,6 +11,7 @@ mod hotkeys;
 mod icons;
 mod launcher;
 mod search;
+mod watch;
 mod windows;
 
 use config::{Action, Browser, Config};
@@ -19,46 +20,29 @@ use objc2::runtime::ProtocolObject;
 use objc2_app_kit::NSApplicationDelegate;
 use objc2_foundation::{NSObject, NSObjectProtocol};
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
-use objc2_foundation::{NSError, NSString, NSTimer, NSURL};
+use objc2_foundation::{NSError, NSString, NSURL};
 use std::path::Path;
-use std::ptr::NonNull;
-use std::sync::{Mutex, RwLock};
-use std::time::SystemTime;
+use std::cell::RefCell;
 
-static CONFIG: RwLock<Config> = RwLock::new(Config {
-    launcher: None,
-    youtube: None,
-    browser_tabs: None,
-    apps: Vec::new(),
-    win: Vec::new(),
-    debug: false,
-    browser: Browser::Safari,
-});
-static MTIME: Mutex<Option<SystemTime>> = Mutex::new(None);
-
-pub fn with_config<R>(f: impl FnOnce(&Config) -> R) -> R {
-    f(&CONFIG.read().unwrap_or_else(|e| e.into_inner()))
+// All shortcuts and config changes arrive on the main queue.
+thread_local! {
+    static CONFIG: RefCell<Config> = RefCell::new(Config::default());
 }
 
-/// Re-reads the config when it changes and updates the registered shortcuts.
+pub fn with_config<R>(f: impl FnOnce(&Config) -> R) -> R {
+    CONFIG.with_borrow(f)
+}
+
 fn reload_config() {
-    let path = config::ensure();
-    let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-    let mut last = MTIME.lock().unwrap_or_else(|e| e.into_inner());
-    if *last == mtime && mtime.is_some() {
-        return;
-    }
-    *last = mtime;
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let Some(text) = watch::read_config() else { return };
     let cfg = Config::parse(&text);
     log::DEBUG.store(cfg.debug, std::sync::atomic::Ordering::Relaxed);
     debug!("config loaded: launcher {:?}, {} window hotkeys, browser {}", cfg.launcher, cfg.win.len(), cfg.browser);
     for a in &cfg.apps {
-        let target = a.url.clone().or_else(|| a.path.as_ref().map(|p| p.display().to_string()));
-        debug!("  {:<20} {:<50} {:?}", a.name, target.unwrap_or("NOT FOUND".into()), a.hotkey);
+        debug!("  {:<20} {:?}", a.name, a.hotkey);
     }
     hotkeys::update(&cfg);
-    *CONFIG.write().unwrap_or_else(|e| e.into_inner()) = cfg;
+    CONFIG.set(cfg);
 }
 
 // ---- actions (main thread) ----
@@ -66,15 +50,7 @@ fn reload_config() {
 fn run_action(action: Action) {
     let mtm = MainThreadMarker::new().expect("main thread");
     match action {
-        Action::Launcher => {
-            launcher::with(|l| l.toggle(launcher::Mode::Apps));
-        }
-        Action::BrowserTabs => {
-            launcher::with(|l| l.toggle(launcher::Mode::Switcher));
-        }
-        Action::YouTube => {
-            launcher::with(|l| l.toggle(launcher::Mode::YouTube));
-        }
+        Action::Panel(mode) => { launcher::with(|l| l.toggle(mode)); }
         Action::App(i) => {
             launcher::with(|l| l.hide());
             open_app(i, true);
@@ -164,7 +140,7 @@ define_class!(
     unsafe impl NSApplicationDelegate for AppDelegate {
         #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
         fn reopen(&self, _: &NSApplication, visible: bool) -> bool {
-            if !visible { run_action(Action::Launcher); }
+            if !visible { run_action(Action::Panel(config::Mode::Apps)); }
             false
         }
     }
@@ -198,8 +174,6 @@ fn main() {
     if hotkeys::init() {
         reload_config();
         launcher::with(|l| l.refresh_switcher(false));
-        let reload = block2::RcBlock::new(|_: NonNull<NSTimer>| reload_config());
-        unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.25, true, &reload) };
         log!(
             "nocast {} started ({} global hotkeys registered)",
             option_env!("NOCAST_VERSION").unwrap_or("dev"),
