@@ -58,23 +58,51 @@ fn web_url(input: &str) -> Option<Retained<NSURL>> {
     parts.URL()
 }
 
-/// Ask Launch Services to open exactly this address, without enumerating tabs.
-fn launch(input: &str, browser: Browser) -> bool {
+/// Open via a specific app, independent of the default handler for a URL scheme.
+fn launch(input: &str, bundle: &str) -> bool {
     let Some(url) = NSURL::URLWithString(&NSString::from_str(input)) else { return false };
     let ws = NSWorkspace::sharedWorkspace();
-    let Some(app) = ws.URLForApplicationWithBundleIdentifier(&NSString::from_str(browser.id())) else {
-        log!("{browser} not found");
+    let Some(app) = ws.URLForApplicationWithBundleIdentifier(&NSString::from_str(bundle)) else {
+        log!("application {bundle} not found");
         return false;
     };
-    let done = block2::RcBlock::new(move |_: *mut NSRunningApplication, err: *mut NSError| {
+    let done = block2::RcBlock::new(|_: *mut NSRunningApplication, err: *mut NSError| {
         if let Some(err) = unsafe { err.as_ref() } {
-            log!("could not open address in {browser} (error {})", err.code());
+            log!("could not open address (error {})", err.code());
         }
     });
     ws.openURLs_withApplicationAtURL_configuration_completionHandler(
         &NSArray::from_slice(&[&*url]), &app, &NSWorkspaceOpenConfiguration::configuration(), Some(&done),
     );
     true
+}
+
+const CHAT_APP: &str = "com.openai.codex";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Chat { Desktop(i32), Web }
+
+impl Chat {
+    pub fn current() -> Self {
+        NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(CHAT_APP))
+            .iter().find(|app| !app.isTerminated() && app.isFinishedLaunching())
+            .map_or(Self::Web, |app| Self::Desktop(app.processIdentifier()))
+    }
+
+    fn url(self, query: &str) -> String {
+        // Encode the whole question as a single value. Never interpret pasted
+        // ampersands, fragments or plus signs as additional link parameters.
+        let q = encode_query(query, "%20");
+        match self {
+            Self::Desktop(_) => format!("codex://new?prompt={q}"),
+            Self::Web => format!("https://chatgpt.com/?q={q}&hints=search"),
+        }
+    }
+
+    pub fn open(self, query: &str, browser: Browser) -> bool {
+        let bundle = match self { Self::Desktop(_) => CHAT_APP, Self::Web => browser.id() };
+        launch(&self.url(query), bundle)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -238,7 +266,7 @@ fn go(url: String, b: Browser, intent: Intent) {
             }
             return;
         }
-        crate::launcher::on_main(move || { launch(&url, b); });
+        crate::launcher::on_main(move || { launch(&url, b.id()); });
     });
 }
 
@@ -246,15 +274,19 @@ const YOUTUBE: &str = "https://youtube.com";
 
 /// https://www.youtube.com/results?search_query=<query, form-encoded>
 pub fn youtube_url(query: &str) -> String {
+    format!("https://www.youtube.com/results?search_query={}", encode_query(query, "+"))
+}
+
+fn encode_query(query: &str, space: &str) -> String {
     let mut q = String::new();
     for byte in query.trim().bytes() {
         match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => q.push(byte as char),
-            b' ' => q.push('+'),
+            b' ' => q.push_str(space),
             _ => q.push_str(&format!("%{byte:02X}")),
         }
     }
-    format!("https://www.youtube.com/results?search_query={q}")
+    q
 }
 
 /// Asks macOS whether nocast may send Apple Events to the browser, prompting if needed.
@@ -346,6 +378,18 @@ mod tests {
         assert!(matches("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s", "https://youtube.com"));
         assert!(matches("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "https://www.youtube.com/"));
         assert!(matches("https://YouTube.com/@channel", "youtube.com"));
+    }
+
+    #[test]
+    fn chat_queries_are_encoded_once_and_cannot_change_the_destination() {
+        let query = " C++ &path=/tmp? #café %20 ";
+        let value = "C%2B%2B%20%26path%3D%2Ftmp%3F%20%23caf%C3%A9%20%2520";
+        assert_eq!(Chat::Desktop(1).url(query), format!("codex://new?prompt={value}"));
+        assert_eq!(Chat::Web.url(query), format!("https://chatgpt.com/?q={value}&hints=search"));
+        for chat in [Chat::Desktop(42), Chat::Web] {
+            let url = NSURL::URLWithString(&NSString::from_str(&chat.url(query))).unwrap();
+            assert_eq!(url.absoluteString().unwrap().to_string(), chat.url(query));
+        }
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use crate::browser::{self, Tab};
+use crate::browser::{self, Chat, Tab};
 use crate::config::{Action, Mode, CMD, CTRL, OPT, SHIFT};
 use crate::search::{self, Desktop, Entry, Icon, Target};
 use objc2::rc::Retained;
@@ -31,6 +31,7 @@ pub struct Launcher {
     icons: RefCell<crate::icons::Icons>,
     shown: Cell<bool>,
     mode: Cell<Mode>,
+    chat: Cell<Option<Chat>>,
     state: RefCell<State>,
     revision: Cell<u64>,
     _observers: RefCell<Vec<Retained<AnyObject>>>,
@@ -76,6 +77,11 @@ impl State {
 
     fn selected(&self) -> Option<Target> {
         self.matches.get(self.sel).map(|&i| self.entries[i].target)
+    }
+
+    fn should_ask(&self) -> bool {
+        let query = self.query.trim();
+        !query.is_empty() && query != "?" && self.address.is_none() && self.matches.is_empty()
     }
 
     fn step(&mut self, delta: isize) {
@@ -182,7 +188,7 @@ pub fn init(mtm: MainThreadMarker) {
     content.addSubview(&input);
 
     // Prepare fonts, backing store and field editor before the first shortcut.
-    input.setPlaceholderString(Some(&NSString::from_str("Search apps and tabs or enter a URL")));
+    input.setPlaceholderString(Some(&NSString::from_str("Search apps, enter a URL or ask ChatGPT")));
     center_label(&input, 18.0, W - 36.0, H / 2.0);
     panel.displayIfNeeded();
     // SAFETY: input is the live NSTextField installed in this panel.
@@ -191,7 +197,7 @@ pub fn init(mtm: MainThreadMarker) {
     let launcher = Launcher {
         input, panel, mode_border, tab_list, divider, tab_highlight, tab_rows,
         icons: RefCell::new(crate::icons::Icons::new()),
-        revision: Cell::new(0), shown: Cell::new(false), mode: Cell::new(Mode::Apps),
+        revision: Cell::new(0), shown: Cell::new(false), mode: Cell::new(Mode::Apps), chat: Cell::new(None),
         state: RefCell::new(State::default()), _observers: RefCell::new(vec![]),
     };
     let edited = block2::RcBlock::new(|_: NonNull<NSNotification>| { with(|l| l.edited()); });
@@ -251,7 +257,7 @@ impl Launcher {
         self.panel.makeFirstResponder(None);
         self.input.setStringValue(&NSString::new());
         let youtube = mode == Mode::YouTube;
-        let prompt = if youtube { "Search YouTube" } else { "Search apps and tabs or enter a URL" };
+        let prompt = if youtube { "Search YouTube" } else { "Search apps, enter a URL or ask ChatGPT" };
         self.input.setPlaceholderString(Some(&NSString::from_str(prompt)));
         self.mode_border.setHidden(!youtube);
         self.state.borrow_mut().edit(String::new());
@@ -411,7 +417,7 @@ impl Launcher {
         let apps = self.mode.get() == Mode::Apps;
         match ev.keyCode() {
             53 => self.hide(),
-            36 | 76 => self.submit(editor.string().to_string()),
+            36 | 76 => { if !ev.isARepeat() { self.submit(editor.string().to_string()); } }
             48 | 125 | 126 if apps && mods & !SHIFT == 0 => {
                 let back = ev.keyCode() == 126 || (ev.keyCode() == 48 && mods == SHIFT);
                 self.state.borrow_mut().step(if back { -1 } else { 1 });
@@ -441,6 +447,21 @@ impl Launcher {
             drop(state);
             self.hide();
             browser::typed(url, browser);
+            return;
+        }
+        if state.should_ask() {
+            let question = state.query.trim().to_owned();
+            drop(state);
+            let chat = Chat::current();
+            // A desktop draft must never silently become a web submission.
+            if self.chat.get() != Some(chat) {
+                self.chat.set(Some(chat));
+                self.render();
+            } else if chat.open(&question, browser) {
+                self.hide();
+            } else {
+                NSBeep();
+            }
             return;
         }
         let target = state.selected();
@@ -486,7 +507,11 @@ impl Launcher {
     fn render(&self) {
         let state = self.state.borrow();
         let visible = if self.mode.get() == Mode::Apps { state.visible() } else { &[] };
-        let rows = visible.len();
+        let chat = if self.mode.get() == Mode::Apps && state.should_ask() {
+            Some(self.chat.get().unwrap_or_else(Chat::current))
+        } else { None };
+        self.chat.set(chat);
+        let rows = visible.len() + usize::from(chat.is_some());
         let height = if rows == 0 { 0.0 } else { TAB_INSET + rows as f64 * TAB_ROW_HEIGHT };
         self.set_height(H + height);
         center_label(&self.input, 18.0, W - 36.0, height + H / 2.0);
@@ -500,13 +525,20 @@ impl Launcher {
             detail.setHidden(hidden);
             icon.setHidden(hidden);
             if hidden { continue; }
-            let entry = &state.entries[visible[n]];
             let y = height - (n+1) as f64 * TAB_ROW_HEIGHT;
             let center = y + TAB_ROW_HEIGHT/2.0;
-            icon.setImage(icons.image(&entry.icon).as_deref());
+            let (label, hint, image) = match chat {
+                Some(Chat::Desktop(pid)) => ("Ask ChatGPT", "New chat", icons.image(&Icon::App(pid))),
+                Some(Chat::Web) => ("Ask ChatGPT", "Web", icons.image(&Icon::Generic)),
+                None => {
+                    let entry = &state.entries[visible[n]];
+                    (entry.title.as_str(), entry.detail.as_str(), icons.image(&entry.icon))
+                }
+            };
+            icon.setImage(image.as_deref());
             icon.setFrame(NSRect::new(NSPoint::new(22.0, center-10.0), NSSize::new(20.0,20.0)));
-            title.setStringValue(&NSString::from_str(&entry.title));
-            detail.setStringValue(&NSString::from_str(&entry.detail));
+            title.setStringValue(&NSString::from_str(label));
+            detail.setStringValue(&NSString::from_str(hint));
             center_label(title, 51.0, W-180.0, center);
             center_label(detail, W-122.0, 100.0, center);
             if n == state.sel.min(TAB_ROWS-1) {
@@ -539,6 +571,25 @@ mod tests {
             assert!(!is_close_shortcut(x, mods));
         }
         assert!(!is_close_shortcut(51, CTRL));
+    }
+
+    #[test]
+    fn ask_only_when_no_local_result_or_url_can_handle_return() {
+        let mut state = State::default();
+        state.tabs.push(Tab::fixture(3, "Inbox", "https://example.org"));
+        state.rebuild();
+        for value in ["", "   ", "?", " ? ", "inb", "example.org", "localhost:3000", "https://other.org/a"] {
+            state.edit(value.to_owned());
+            assert!(!state.should_ask(), "{value:?}");
+        }
+        for value in ["explain tides", "weather in Tokyo?", "C++", "no-match"] {
+            state.edit(value.to_owned());
+            assert!(state.should_ask(), "{value:?}");
+            assert!(state.selected().is_none());
+        }
+        state.tabs.push(Tab::fixture(4, "No-match notes", "https://another.org"));
+        state.rebuild();
+        assert!(!state.should_ask());
     }
 
     #[test]
