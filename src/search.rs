@@ -98,7 +98,7 @@ pub fn build(desktop: &Desktop, tabs: &[Tab], config: &Config) -> Vec<Entry> {
         let title = if tab.title.trim().is_empty() { &tab.url } else { &tab.title };
         if title.is_empty() || (!tab.url.is_empty() && !seen.insert(tab.url.as_str())) { continue; }
         let mut row = Entry::new(title, "Tab", Target::Page(i), favicon(&tab.url));
-        row.site = Some(tab.url.clone());
+        row.site = Some(browser::normalize(&tab.url));
         rows.push(row);
     }
     let mut matched = vec![false; config.apps.len()];
@@ -132,8 +132,9 @@ pub fn build(desktop: &Desktop, tabs: &[Tab], config: &Config) -> Vec<Entry> {
     for (i, saved) in config.apps.iter().enumerate() {
         if matched[i] { continue; }
         let shortcut = saved.hotkey.map(|h| h.to_string());
-        let (kind, icon) = if let Some(url) = &saved.url {
-            if let Some(row) = rows.iter_mut().find(|r| r.site.as_ref().is_some_and(|u| browser::matches(u, url))) {
+        let site = saved.url.as_deref().map(browser::normalize);
+        let (kind, icon) = if let (Some(url), Some(want)) = (&saved.url, &site) {
+            if let Some(row) = rows.iter_mut().find(|r| r.site.as_ref().is_some_and(|u| browser::normalized_match(u, want))) {
                 row.aliases.extend([saved.name.to_lowercase(), site_key(url)]);
                 if let Some(key) = shortcut { row.detail = key; }
                 continue;
@@ -145,7 +146,7 @@ pub fn build(desktop: &Desktop, tabs: &[Tab], config: &Config) -> Vec<Entry> {
             ("App", saved.path.clone().map(Icon::File).unwrap_or(Icon::Generic))
         };
         let mut row = Entry::new(&saved.name, shortcut.as_deref().unwrap_or(kind), Target::Saved(i), icon);
-        row.site = saved.url.clone();
+        row.site = site;
         if let Some(url) = &saved.url { row.aliases.push(site_key(url)); }
         rows.push(row);
     }

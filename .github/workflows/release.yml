@@ -19,13 +19,13 @@ jobs:
         run: rustup update stable && rustup default stable
 
       - name: Test
-        run: cargo test
+        run: cargo test --locked
 
       - name: Build
         run: |
-          VERSION="0.1.${{ github.run_number }}"
+          VERSION="$(cargo pkgid --locked | sed -E 's/.*[#@]//')"
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
-          NOCAST_VERSION="$VERSION" cargo build --release
+          cargo build --release --locked
 
       - name: Bundle
         run: |
@@ -41,5 +41,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "v$VERSION" nocast.zip install.sh \
-            --title "nocast $VERSION" --latest \
+            --target "${{ github.sha }}" --title "Nocast $VERSION" --latest \
             --notes "Install or update: \`curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/install.sh | sh\`"

@@ -163,8 +163,8 @@ fn main() {
     if hotkeys::init() {
         reload_config();
         log!(
-            "nocast {} started ({} global hotkeys registered)",
-            option_env!("NOCAST_VERSION").unwrap_or("dev"),
+            "Nocast {} started ({} global hotkeys registered)",
+            env!("CARGO_PKG_VERSION"),
             hotkeys::registered_count()
         );
     }

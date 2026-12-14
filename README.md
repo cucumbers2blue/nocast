@@ -1,4 +1,4 @@
-# nocast
+# Nocast 0.2.0
 
 A tiny app launcher and window manager for macOS. One small background app, no Dock icon, no settings window, one text file for config.
 
@@ -65,6 +65,6 @@ Logs: `~/Library/Logs/nocast.log` (errors only). Add a line `debug` to the confi
 
 ## How it works
 
-The Rust code in `src/` uses AppKit, native Apple Events and Accessibility. The panel renders cached results first and refreshes tabs and windows on separate serial queues. File notifications reload the config without idle polling. Favicon requests use an ephemeral URL session with cookies disabled and a bounded in-memory icon cache. No browser helper process is needed.
+The Rust code in `src/` uses AppKit, native Apple Events and Accessibility. The panel renders cached results first and refreshes tabs and windows on separate serial queues. File notifications reload the config without idle polling. Favicon requests use an ephemeral URL session with cookies disabled and no credentials. ImageIO produces thumbnails up to 40 pixels on a background queue. Nocast caches up to 128 icons in memory and up to 128 PNGs in `~/Library/Caches/com.github.cucumbers2blue.nocast/favicons`. Disk entries use hashed origins and expire after seven days. No page paths, queries or tab titles are saved with them. No browser helper process is needed.
 
-Run `cargo test --locked` and `cargo build --release --locked` on macOS. The install script downloads the latest published release. Local development builds are separate from published releases.
+Run `cargo test --locked` and `cargo build --release --locked` on macOS. The install script downloads the latest published release. The app and release workflow read the version from `Cargo.toml`. Bump it and update `Cargo.lock` for each new release on `main`.

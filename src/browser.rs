@@ -217,18 +217,20 @@ impl Tab {
 enum Intent { Typed, Shortcut, YouTube }
 
 fn pick<'a>(pages: &'a [Tab], url: &str, intent: Intent, front: bool) -> Option<&'a Tab> {
-    let mut hits = pages.iter().filter(|tab| match intent {
-        Intent::YouTube => matches(&tab.url, YOUTUBE),
-        Intent::Shortcut => matches(&tab.url, url),
-        Intent::Typed => same_address(&tab.url, url),
+    let site = match intent {
+        Intent::YouTube => Some(normalize(YOUTUBE)),
+        Intent::Shortcut => Some(normalize(url)),
+        Intent::Typed => None,
+    };
+    let mut hits = pages.iter().filter(|tab| match &site {
+        Some(want) => normalized_match(&normalize(&tab.url), want),
+        None => same_address(&tab.url, url),
     });
-    let first = hits.clone().next()?;
-    while let Some(tab) = hits.next() {
-        if tab.active {
-            return Some(if front && intent == Intent::Shortcut { hits.next().unwrap_or(first) } else { tab });
-        }
-    }
-    Some(first)
+    let first = hits.next()?;
+    let active = if first.active { first } else if let Some(tab) = hits.find(|tab| tab.active) {
+        tab
+    } else { return Some(first) };
+    if front && intent == Intent::Shortcut { hits.next().or(Some(first)) } else { Some(active) }
 }
 
 // A bare site can focus a deep link. Explicit paths, query strings and
@@ -317,25 +319,35 @@ fn allowed(b: Browser, prompt: bool) -> bool {
     status == 0 || (prompt && status != -1743)
 }
 
-/// "https://www.github.com/foo/bar?x" matches "github.com/foo", but not "github.community".
-pub fn matches(tab_url: &str, want: &str) -> bool {
-    let (a, b) = (normalize(tab_url), normalize(want));
-    if b.is_empty() || !a.starts_with(&b) {
+/// "github.com/foo/bar?x" matches "github.com/foo", but not "github.community".
+pub fn normalized_match(a: &str, b: &str) -> bool {
+    if b.is_empty() || !a.starts_with(b) {
         return false;
     }
     matches!(a[b.len()..].chars().next(), None | Some('/' | '?' | '#'))
 }
 
-fn normalize(url: &str) -> String {
-    let u = url.trim().to_lowercase();
-    let u = u.split_once("://").map_or(u.as_str(), |(_, rest)| rest);
-    let u = u.strip_prefix("www.").unwrap_or(u);
-    u.trim_end_matches('/').to_string()
+pub fn normalize(url: &str) -> String {
+    let u = url.trim();
+    let u = u.split_once("://").map_or(u, |(_, rest)| rest);
+    let u = if u.get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case("www.")) { &u[4..] } else { u };
+    u.trim_end_matches('/').to_lowercase()
+}
+
+#[cfg(test)]
+impl Tab {
+    pub fn fixture(pid: i32, title: &str, url: &str) -> Self {
+        Self { pid, title: title.into(), url: url.into(), ..Self::default() }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn matches(tab_url: &str, want: &str) -> bool {
+        normalized_match(&normalize(tab_url), &normalize(want))
+    }
 
     #[test]
     fn web_addresses_preserve_paths_queries_and_fragments() {
@@ -427,12 +439,5 @@ mod tests {
             assert_eq!(pick(&pages, YOUTUBE, intent, front).unwrap().url, pages[i].url);
         }
         assert!(pick(&pages, "https://example.org", Intent::Typed, true).is_none());
-    }
-}
-
-#[cfg(test)]
-impl Tab {
-    pub fn fixture(pid: i32, title: &str, url: &str) -> Self {
-        Self { pid, title: title.into(), url: url.into(), ..Self::default() }
     }
 }

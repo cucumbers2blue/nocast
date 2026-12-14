@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleIdentifier</key>        <string>com.github.cucumbers2blue.nocast</string>
-    <key>CFBundleName</key>              <string>nocast</string>
+    <key>CFBundleName</key>              <string>Nocast</string>
     <key>CFBundleExecutable</key>        <string>nocast</string>
     <key>CFBundlePackageType</key>       <string>APPL</string>
     <key>CFBundleShortVersionString</key><string>__VERSION__</string>
