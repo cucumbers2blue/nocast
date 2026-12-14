@@ -55,8 +55,9 @@ cat <<'MSG'
 
 nocast is installed and running.
 
-1. macOS will ask to give nocast Accessibility access. Click "Open System Settings"
-   and turn nocast on. Hotkeys start working right away.
+1. For window shortcuts, allow nocast to control the apps you want to manage:
+   System Settings > Privacy & Security > System & App Protection Override
+   (on earlier macOS versions, use Accessibility).
 2. To use cmd+space, turn off Spotlight's shortcut:
    System Settings > Keyboard > Keyboard Shortcuts > Spotlight.
 3. The first time you open a website, allow nocast to control Safari (or Chrome, or Helium).

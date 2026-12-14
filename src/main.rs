@@ -1,25 +1,27 @@
 // nocast: a tiny app launcher and window manager for macOS.
 //
-// A keyboard event tap on its own thread catches the configured hotkeys and
-// hands the matching action to the main thread, which owns all UI work.
+// macOS dispatches the registered shortcuts to the main thread.
 
 #[macro_use]
 mod log;
 mod browser;
 mod config;
 mod ffi;
+mod hotkeys;
+mod icons;
 mod launcher;
+mod search;
 mod windows;
 
-use config::{Action, Browser, Config, MODS};
-use ffi::*;
-use objc2::MainThreadMarker;
+use config::{Action, Browser, Config};
+use objc2::{define_class, MainThreadMarker, MainThreadOnly};
+use objc2::runtime::ProtocolObject;
+use objc2_app_kit::NSApplicationDelegate;
+use objc2_foundation::{NSObject, NSObjectProtocol};
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
-use objc2_foundation::{NSDictionary, NSError, NSNumber, NSString, NSTimer, NSURL};
-use std::cell::Cell;
-use std::ffi::c_void;
+use objc2_foundation::{NSError, NSString, NSTimer, NSURL};
 use std::path::Path;
-use std::ptr::{null, null_mut, NonNull};
+use std::ptr::NonNull;
 use std::sync::{Mutex, RwLock};
 use std::time::SystemTime;
 
@@ -38,7 +40,7 @@ pub fn with_config<R>(f: impl FnOnce(&Config) -> R) -> R {
     f(&CONFIG.read().unwrap_or_else(|e| e.into_inner()))
 }
 
-/// Re-reads the config if the file changed since last time. Cheap: one stat.
+/// Re-reads the config when it changes and updates the registered shortcuts.
 fn reload_config() {
     let path = config::ensure();
     let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
@@ -55,81 +57,23 @@ fn reload_config() {
         let target = a.url.clone().or_else(|| a.path.as_ref().map(|p| p.display().to_string()));
         debug!("  {:<20} {:<50} {:?}", a.name, target.unwrap_or("NOT FOUND".into()), a.hotkey);
     }
+    hotkeys::update(&cfg);
     *CONFIG.write().unwrap_or_else(|e| e.into_inner()) = cfg;
-}
-
-// ---- keyboard tap (runs on its own thread) ----
-
-thread_local! {
-    static TAP: Cell<*mut c_void> = const { Cell::new(null_mut()) };
-}
-
-extern "C" fn on_event(_: *mut c_void, kind: u32, event: CGEventRef, _: *mut c_void) -> CGEventRef {
-    if kind == kCGEventTapDisabledByTimeout || kind == kCGEventTapDisabledByUserInput {
-        TAP.with(|t| unsafe { CGEventTapEnable(t.get(), true) });
-        return event;
-    }
-    if kind != kCGEventKeyDown {
-        return event;
-    }
-    let mods = unsafe { CGEventGetFlags(event) } & MODS;
-    if mods == 0 {
-        return event; // plain typing: let it through untouched
-    }
-    reload_config();
-    let key = unsafe { CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode) } as u16;
-    let Some(action) = with_config(|c| c.lookup(key, mods)) else { return event };
-    let repeat = unsafe { CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) } != 0;
-    if !repeat {
-        debug!("hotkey: key {key}, modifiers {mods:#x} -> {action:?}");
-        post_to_main(action);
-    }
-    null_mut() // swallow the hotkey
-}
-
-fn start_tap() {
-    std::thread::spawn(|| unsafe {
-        let tap = CGEventTapCreate(
-            kCGSessionEventTap,
-            kCGHeadInsertEventTap,
-            kCGEventTapOptionDefault,
-            1 << kCGEventKeyDown,
-            on_event,
-            null_mut(),
-        );
-        if tap.is_null() {
-            log!("could not listen for hotkeys (Accessibility permission?)");
-            std::process::exit(1); // launchd restarts us
-        }
-        TAP.with(|t| t.set(tap));
-        debug!("listening for hotkeys");
-        let source = CFMachPortCreateRunLoopSource(null(), tap, 0);
-        CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopCommonModes);
-        CGEventTapEnable(tap, true);
-        CFRunLoopRun();
-    });
 }
 
 // ---- actions (main thread) ----
 
-fn post_to_main(action: Action) {
-    let ctx = Box::into_raw(Box::new(action)) as *mut c_void;
-    unsafe { dispatch_async_f(&raw const _dispatch_main_q as *mut c_void, ctx, run_action) };
-}
-
-extern "C" fn run_action(ctx: *mut c_void) {
-    let action = *unsafe { Box::from_raw(ctx as *mut Action) };
+fn run_action(action: Action) {
     let mtm = MainThreadMarker::new().expect("main thread");
     match action {
         Action::Launcher => {
             launcher::with(|l| l.toggle(launcher::Mode::Apps));
         }
+        Action::BrowserTabs => {
+            launcher::with(|l| l.toggle(launcher::Mode::Switcher));
+        }
         Action::YouTube => {
             launcher::with(|l| l.toggle(launcher::Mode::YouTube));
-        }
-        Action::BrowserTabs => {
-            let browser = with_config(|c| c.browser);
-            launcher::with(|l| l.toggle(launcher::Mode::BrowserTabs(browser)));
         }
         Action::App(i) => {
             launcher::with(|l| l.hide());
@@ -210,34 +154,57 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 // ---- startup ----
 
+// Opening the running app from Finder also brings up its search panel.
+define_class!(
+    #[unsafe(super = NSObject)]
+    #[thread_kind = MainThreadOnly]
+    struct AppDelegate;
+
+    unsafe impl NSObjectProtocol for AppDelegate {}
+    unsafe impl NSApplicationDelegate for AppDelegate {
+        #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
+        fn reopen(&self, _: &NSApplication, visible: bool) -> bool {
+            if !visible { run_action(Action::Launcher); }
+            false
+        }
+    }
+);
+
 fn main() {
     let mtm = MainThreadMarker::new().expect("main thread");
-    reload_config();
-    log!(
-        "nocast {} started (Accessibility {})",
-        option_env!("NOCAST_VERSION").unwrap_or("dev"),
-        if unsafe { AXIsProcessTrusted() } { "on" } else { "off: waiting for permission" }
-    );
-
+    // NSAppleScript requires a main thread. Enumerate tabs in a short-lived
+    // copy of this executable so a busy browser cannot block the search panel.
+    if let Some(arg) = std::env::args().nth(1)
+        && matches!(arg.as_str(), "--list-tabs" | "--cached-tabs")
+    {
+        let browser = match std::env::args().nth(2).as_deref() {
+            Some("Safari") => Browser::Safari,
+            Some("Google Chrome") => Browser::Chrome,
+            Some("Helium") => Browser::Helium,
+            _ => std::process::exit(2),
+        };
+        let tabs = browser::open_tabs(browser, arg == "--list-tabs");
+        if serde_json::to_writer(std::io::stdout().lock(), &tabs).is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory); // no Dock icon
+    let delegate: objc2::rc::Retained<AppDelegate> = unsafe { objc2::msg_send![AppDelegate::alloc(mtm), init] };
+    app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     launcher::init(mtm);
 
-    // Hotkeys and window moving need Accessibility. Ask once, then wait for it.
-    if unsafe { AXIsProcessTrusted() } {
-        start_tap();
-    } else {
-        let key = NSString::from_str("AXTrustedCheckOptionPrompt");
-        let yes = NSNumber::new_bool(true);
-        let opts = NSDictionary::from_slices(&[&*key], &[&*yes]);
-        unsafe { AXIsProcessTrustedWithOptions(&*opts as *const _ as CFTypeRef) };
-        let wait = block2::RcBlock::new(|timer: NonNull<NSTimer>| {
-            if unsafe { AXIsProcessTrusted() } {
-                unsafe { timer.as_ref().invalidate() };
-                start_tap();
-            }
-        });
-        unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(1.0, true, &wait) };
+    if hotkeys::init() {
+        reload_config();
+        launcher::with(|l| l.refresh_switcher(false));
+        let reload = block2::RcBlock::new(|_: NonNull<NSTimer>| reload_config());
+        unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.25, true, &reload) };
+        log!(
+            "nocast {} started ({} global hotkeys registered)",
+            option_env!("NOCAST_VERSION").unwrap_or("dev"),
+            hotkeys::registered_count()
+        );
     }
 
     app.run();

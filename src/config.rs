@@ -31,7 +31,7 @@ Finder
 # Search YouTube in the browser. opt+cmd+y unless changed here (or: off).
 # youtube-search   opt+cmd+y
 
-# List tabs across the browser's windows. opt+cmd+l unless changed here (or: off).
+# Blue switcher for running apps, windows and browser tabs. opt+cmd+l unless changed here (or: off).
 # browser-tabs     opt+cmd+l
 
 full    opt+up
@@ -51,7 +51,6 @@ pub const CMD: u64 = 0x100000;
 pub const OPT: u64 = 0x80000;
 pub const CTRL: u64 = 0x40000;
 pub const SHIFT: u64 = 0x20000;
-pub const MODS: u64 = CMD | OPT | CTRL | SHIFT;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Hotkey {
@@ -133,6 +132,15 @@ pub struct Config {
 }
 
 impl Config {
+    pub fn hotkeys(&self) -> impl Iterator<Item = Hotkey> {
+        self.launcher
+            .into_iter()
+            .chain(self.apps.iter().filter_map(|app| app.hotkey))
+            .chain(self.win.iter().map(|(hotkey, _)| *hotkey))
+            .chain(self.youtube)
+            .chain(self.browser_tabs)
+    }
+
     pub fn lookup(&self, key: u16, mods: u64) -> Option<Action> {
         let hk = Hotkey { key, mods };
         if self.launcher == Some(hk) {
@@ -307,8 +315,12 @@ pub fn keycode(k: &str) -> Option<u16> {
 /// Falls back to the first app whose name starts with it ("Logic Pro" -> "Logic Pro X.app"),
 /// also looking one folder deep in /Applications.
 fn find_app(name: &str) -> Option<PathBuf> {
+    find_app_in_home(name, &home())
+}
+
+fn find_app_in_home(name: &str, user_home: &str) -> Option<PathBuf> {
     if name.starts_with('/') || name.starts_with('~') {
-        let p = PathBuf::from(name.replacen('~', &home(), 1));
+        let p = PathBuf::from(name.replacen('~', user_home, 1));
         return p.exists().then_some(p);
     }
     let name = name.trim_end_matches(".app");
@@ -322,11 +334,11 @@ fn find_app(name: &str) -> Option<PathBuf> {
     .iter()
     .map(PathBuf::from)
     .collect();
-    dirs.push(PathBuf::from(home()).join("Applications"));
+    dirs.push(PathBuf::from(user_home).join("Applications"));
     if let Some(p) = dirs.iter().map(|d| d.join(format!("{name}.app"))).find(|p| p.exists()) {
         return Some(p);
     }
-    for d in ["/Applications".into(), PathBuf::from(home()).join("Applications")] {
+    for d in ["/Applications".into(), PathBuf::from(user_home).join("Applications")] {
         if let Ok(entries) = std::fs::read_dir(&d) {
             for e in entries.flatten() {
                 let p = e.path();
@@ -496,16 +508,16 @@ mod tests {
     fn finds_apps_by_prefix_and_in_subfolders() {
         let home = std::env::temp_dir().join(format!("nocast-test-{}", std::process::id()));
         let apps = home.join("Applications");
-        std::fs::create_dir_all(apps.join("Logic Pro X.app")).unwrap();
-        std::fs::create_dir_all(apps.join("Adobe Photoshop 2025/Adobe Photoshop 2025.app")).unwrap();
-        unsafe { std::env::set_var("HOME", &home) };
-        assert_eq!(find_app("Logic Pro"), Some(apps.join("Logic Pro X.app")));
+        std::fs::create_dir_all(apps.join("Nocast Fixture Synth X.app")).unwrap();
+        std::fs::create_dir_all(apps.join("Nocast Fixture Paint 2025/Nocast Fixture Paint 2025.app")).unwrap();
+        let find_app = |name: &str| find_app_in_home(name, home.to_str().unwrap());
+        assert_eq!(find_app("Nocast Fixture Synth"), Some(apps.join("Nocast Fixture Synth X.app")));
         // Lowercase also works (macOS may keep the typed casing in the path).
-        let lower = find_app("logic pro x").unwrap();
-        assert_eq!(lower.to_string_lossy().to_lowercase(), apps.join("logic pro x.app").to_string_lossy().to_lowercase());
+        let lower = find_app("nocast fixture synth x").unwrap();
+        assert_eq!(lower.to_string_lossy().to_lowercase(), apps.join("nocast fixture synth x.app").to_string_lossy().to_lowercase());
         assert_eq!(
-            find_app("Adobe Photoshop"),
-            Some(apps.join("Adobe Photoshop 2025/Adobe Photoshop 2025.app"))
+            find_app("Nocast Fixture Paint"),
+            Some(apps.join("Nocast Fixture Paint 2025/Nocast Fixture Paint 2025.app"))
         );
         assert_eq!(find_app("Nope"), None);
         std::fs::remove_dir_all(&home).unwrap();

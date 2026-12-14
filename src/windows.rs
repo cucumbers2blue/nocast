@@ -4,9 +4,10 @@
 use crate::config::Win;
 use crate::ffi::*;
 use objc2::MainThreadMarker;
-use objc2_app_kit::{NSScreen, NSWorkspace};
-use objc2_foundation::NSString;
+use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSScreen, NSWorkspace};
+use objc2_foundation::{NSDictionary, NSNumber, NSString};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Rect {
@@ -36,10 +37,29 @@ impl Drop for Cf {
 }
 
 fn copy_attr(el: AXUIElementRef, name: &str) -> Option<Cf> {
+    read_attr(el, name).ok()
+}
+
+fn read_attr(el: AXUIElementRef, name: &str) -> Result<Cf, i32> {
     let name = NSString::from_str(name);
     let mut value: CFTypeRef = std::ptr::null();
     let err = unsafe { AXUIElementCopyAttributeValue(el, cf(&name), &mut value) };
-    (err == 0 && !value.is_null()).then_some(Cf(value))
+    if err == 0 && !value.is_null() {
+        Ok(Cf(value))
+    } else {
+        Err(err)
+    }
+}
+
+pub fn request_window_access() {
+    static REQUESTED: AtomicBool = AtomicBool::new(false);
+    if !REQUESTED.swap(true, Ordering::Relaxed) {
+        log!("window shortcuts need access in Privacy & Security > System & App Protection Override (Accessibility on earlier macOS)");
+        let key = NSString::from_str("AXTrustedCheckOptionPrompt");
+        let yes = NSNumber::new_bool(true);
+        let options = NSDictionary::from_slices(&[&*key], &[&*yes]);
+        unsafe { AXIsProcessTrustedWithOptions(&*options as *const _ as CFTypeRef) };
+    }
 }
 
 fn set_attr(el: AXUIElementRef, name: &str, value: CFTypeRef) {
@@ -49,6 +69,60 @@ fn set_attr(el: AXUIElementRef, name: &str, value: CFTypeRef) {
 
 fn cf(s: &NSString) -> CFTypeRef {
     s as *const NSString as CFTypeRef
+}
+
+/// A retained accessibility window. Keeping the element identifies even two
+/// untitled windows of the same app, and a closed element simply becomes invalid.
+pub struct OpenWindow {
+    element: Cf,
+    pub pid: i32,
+    pub title: String,
+}
+
+// The owned AXUIElement is a Core Foundation reference, independent of AppKit.
+// The scanner transfers sole ownership to the UI thread before it can be used.
+unsafe impl Send for OpenWindow {}
+
+pub fn list(pid: i32, owner: &str) -> Result<Vec<OpenWindow>, i32> {
+    let app = Cf(unsafe { AXUIElementCreateApplication(pid) });
+    unsafe { AXUIElementSetMessagingTimeout(app.0, 0.35) };
+    let list = read_attr(app.0, "AXWindows")?;
+    let mut windows = Vec::new();
+    if unsafe { CFGetTypeID(list.0) != CFArrayGetTypeID() } { return Ok(windows); }
+    for index in 0..unsafe { CFArrayGetCount(list.0) } {
+        // AXWindows contains AXUIElements. Retain this one past the array's lifetime.
+        let element = Cf(unsafe { CFRetain(CFArrayGetValueAtIndex(list.0, index)) });
+        unsafe { AXUIElementSetMessagingTimeout(element.0, 0.35) };
+        let title = copy_attr(element.0, "AXTitle").and_then(|title| {
+            if unsafe { CFGetTypeID(title.0) != CFStringGetTypeID() } { return None; }
+            // CFString and NSString are toll-free bridged.
+            Some(unsafe { &*title.0.cast::<NSString>() }.to_string())
+        }).filter(|s| !s.trim().is_empty())
+          .unwrap_or_else(|| format!("{owner} window {}", index + 1));
+        windows.push(OpenWindow { element, pid, title });
+    }
+    Ok(windows)
+}
+
+impl OpenWindow {
+    pub fn close(&self) {
+        if let Some(button) = copy_attr(self.element.0, "AXCloseButton") {
+            let press = NSString::from_str("AXPress");
+            unsafe { AXUIElementPerformAction(button.0, cf(&press)); }
+        }
+    }
+
+    pub fn focus(&self) -> bool {
+        let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(self.pid) else { return false };
+        if copy_attr(self.element.0, "AXRole").is_none() { return false; }
+        if app.isHidden() { app.unhide(); }
+        set_attr(self.element.0, "AXMinimized", unsafe { kCFBooleanFalse });
+        #[allow(deprecated)]
+        app.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
+        set_attr(self.element.0, "AXMain", unsafe { kCFBooleanTrue });
+        let action = NSString::from_str("AXRaise");
+        unsafe { AXUIElementPerformAction(self.element.0, cf(&action)) == 0 }
+    }
 }
 
 fn get_frame(win: AXUIElementRef) -> Option<Rect> {
@@ -125,9 +199,16 @@ pub fn run(action: Win, mtm: MainThreadMarker) {
     let app = Cf(unsafe { AXUIElementCreateApplication(front.processIdentifier()) });
     unsafe { AXUIElementSetMessagingTimeout(app.0, 1.0) };
     let name = front.localizedName().map(|n| n.to_string()).unwrap_or_default();
-    let Some(win) = copy_attr(app.0, "AXFocusedWindow") else {
-        debug!("window {action:?}: {name} has no focused window");
-        return;
+    let win = match read_attr(app.0, "AXFocusedWindow") {
+        Ok(win) => win,
+        Err(status) if status == kAXErrorAPIDisabled => {
+            request_window_access();
+            return;
+        }
+        Err(err) => {
+            debug!("window {action:?}: couldn't read {name}'s focused window (AXError {err})");
+            return;
+        }
     };
     let Some(frame) = get_frame(win.0) else {
         debug!("window {action:?}: couldn't read {name}'s window frame");

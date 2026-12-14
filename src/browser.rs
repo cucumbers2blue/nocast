@@ -39,12 +39,13 @@ pub fn search_youtube(query: &str, b: Browser) {
     go(&youtube_url(query), Some(YOUTUBE), b);
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct OpenTab {
     window: i64,
     index: i64,
     id: Option<i64>,
     title: String,
-    url: String,
+    pub url: String,
 }
 
 impl OpenTab {
@@ -59,6 +60,7 @@ impl OpenTab {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct OpenTabs {
     pid: i32,
     pub tabs: Vec<OpenTab>,
@@ -70,11 +72,11 @@ pub enum TabAction {
     Close,
 }
 
-pub fn open_tabs(b: Browser) -> Option<OpenTabs> {
+pub fn open_tabs(b: Browser, prompt: bool) -> Option<OpenTabs> {
     let Some(app) = running_app(b) else {
         return Some(OpenTabs { pid: 0, tabs: vec![] });
     };
-    if !allowed(b) {
+    if !allowed(b, prompt) {
         log!("{b} tabs require permission in System Settings > Privacy & Security > Automation > nocast");
         return None;
     }
@@ -104,9 +106,30 @@ impl OpenTabs {
         if !running_app(b).is_some_and(|app| app.processIdentifier() == self.pid) {
             return false;
         }
-        let (window, target) = if let Some(id) = tab.id {
-            (format!("\"{}\"", tab.window), format!("set pickedTab to tab id \"{id}\" of w"))
-        } else {
+        run(b, &tab_action_script(b, tab, action)).as_deref() == Some("ok")
+    }
+}
+
+fn tab_action_script(b: Browser, tab: &OpenTab, action: TabAction) -> String {
+    let (window, target) = match (tab.id, action) {
+        (Some(id), TabAction::Select) => (
+            format!("\"{}\"", tab.window),
+            format!(r#"
+                set pageIDs to id of every tab of w
+                set pickedIndex to 0
+                repeat with i from 1 to count of pageIDs
+                    if (item i of pageIDs as text) is "{id}" then
+                        set pickedIndex to i as integer
+                        exit repeat
+                    end if
+                end repeat
+                if pickedIndex is 0 then return "stale""#),
+        ),
+        (Some(id), TabAction::Close) => (
+            format!("\"{}\"", tab.window),
+            format!("set pickedTab to tab id \"{id}\" of w"),
+        ),
+        (None, _) => {
             // Safari exposes tab positions. Check the selected slot before acting on it.
             let title = escape(&tab.title);
             let url = escape(&tab.url);
@@ -119,37 +142,39 @@ impl OpenTabs {
                 considering case
                     if pageTitle is not "{title}" or pageURL is not "{url}" then return "stale"
                 end considering"#, tab.index))
-        };
-        let command = match action {
-            TabAction::Close => "close pickedTab".to_string(),
-            TabAction::Select => {
-                let (minimized, selected) = match b {
-                    Browser::Safari => ("miniaturized", "current tab"),
-                    Browser::Chrome | Browser::Helium => ("minimized", "active tab"),
-                };
-                format!(r#"
-                    set {selected} of w to pickedTab
-                    try
-                        if {minimized} of w then set {minimized} of w to false
-                    end try
-                    try
-                        set index of w to 1
-                    end try
-                    activate"#)
-            }
-        };
-        let app_id = b.id();
-        run(b, &format!(r#"
-            tell application id "{app_id}"
-                with timeout of 5 seconds
-                    set w to window id {window}
-                    {target}
-                    {command}
-                end timeout
-            end tell
-            return "ok"
-        "#)).as_deref() == Some("ok")
-    }
+        }
+    };
+    let command = match action {
+        TabAction::Close => "close pickedTab".to_string(),
+        TabAction::Select => {
+            let (minimized, select) = match b {
+                Browser::Safari => ("miniaturized", "set current tab of w to pickedTab"),
+                // Chromium exposes the selected tab as read-only. Resolve its current
+                // position by ID since the tab may have moved since the picker opened.
+                Browser::Chrome | Browser::Helium => ("minimized", "set active tab index of w to pickedIndex"),
+            };
+            format!(r#"
+                {select}
+                try
+                    if {minimized} of w then set {minimized} of w to false
+                end try
+                try
+                    set index of w to 1
+                end try
+                activate"#)
+        }
+    };
+    let app_id = b.id();
+    format!(r#"
+        tell application id "{app_id}"
+            with timeout of 5 seconds
+                set w to window id {window}
+                {target}
+                {command}
+            end timeout
+        end tell
+        return "ok"
+    "#)
 }
 
 fn running_app(b: Browser) -> Option<Retained<NSRunningApplication>> {
@@ -227,7 +252,7 @@ fn go(url: &str, navigate_in: Option<&str>, b: Browser) {
         .and_then(|a| a.bundleIdentifier())
         .is_some_and(|front| front.to_string() == id);
 
-    if !allowed(b) {
+    if !allowed(b, true) {
         log!("nocast isn't allowed to control {b}. Turn it on in System Settings > Privacy & Security > Automation > nocast > {b}");
     }
 
@@ -393,7 +418,7 @@ fn execute(b: Browser, source: &str) -> Option<Retained<NSAppleEventDescriptor>>
 }
 
 /// Asks macOS whether nocast may send Apple Events to the browser, prompting if needed.
-fn allowed(b: Browser) -> bool {
+fn allowed(b: Browser, prompt: bool) -> bool {
     use crate::ffi::{AEDesc, AECreateDesc, AEDeterminePermissionToAutomateTarget, AEDisposeDesc};
     const TYPE_BUNDLE_ID: u32 = u32::from_be_bytes(*b"bund");
     const WILDCARD: u32 = u32::from_be_bytes(*b"****");
@@ -403,7 +428,7 @@ fn allowed(b: Browser) -> bool {
         if AECreateDesc(TYPE_BUNDLE_ID, id.as_ptr().cast(), id.len() as isize, &mut target) != 0 {
             return true; // can't tell; just try
         }
-        let s = AEDeterminePermissionToAutomateTarget(&target, WILDCARD, WILDCARD, true);
+        let s = AEDeterminePermissionToAutomateTarget(&target, WILDCARD, WILDCARD, prompt);
         AEDisposeDesc(&mut target);
         s
     };
@@ -417,7 +442,7 @@ fn allowed(b: Browser) -> bool {
             _ => "unknown".to_string(),
         }
     );
-    status != -1743
+    status == 0 || (prompt && status != -1743)
 }
 
 #[derive(Debug, Default)]
@@ -479,6 +504,19 @@ fn normalize(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chromium_tab_selection_resolves_the_id_before_setting_the_index() {
+        let tab = OpenTab { window: 7, index: 3, id: Some(42), title: String::new(), url: String::new() };
+        for browser in [Browser::Chrome, Browser::Helium] {
+            let script = tab_action_script(browser, &tab, TabAction::Select);
+            assert!(script.contains("id of every tab of w"));
+            assert!(script.contains(r#"if (item i of pageIDs as text) is "42""#));
+            assert!(script.contains(r#"if pickedIndex is 0 then return "stale""#));
+            assert!(script.contains("set active tab index of w to pickedIndex"));
+            assert!(!script.contains("set active tab of w"));
+        }
+    }
 
     #[test]
     fn url_matching() {

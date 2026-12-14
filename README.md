@@ -10,7 +10,7 @@ curl -fsSL https://raw.githubusercontent.com/cucumbers2blue/nocast/main/install.
 
 Then:
 
-1. Allow Accessibility when macOS asks (System Settings > Privacy & Security > Accessibility > nocast on). You'll be asked again after each update. Websites also ask once to control Safari (or Chrome, or Helium).
+1. Window shortcuts need permission to control the apps you move or resize. In System Settings > Privacy & Security, use **System & App Protection Override** on macOS 27.3 or later and **Accessibility** on earlier versions. If offered **Choose Apps**, select the apps whose windows you want to manage. You may need to approve access again after updates. Websites ask separately to control Safari, Chrome, or Helium.
 2. If you use `cmd+space`, turn off Spotlight's shortcut in System Settings > Keyboard > Keyboard Shortcuts > Spotlight.
 
 Uninstall:
@@ -46,12 +46,12 @@ next    opt+cmd+up
 - Websites: a name, the address, and an optional hotkey. If a Safari tab already has the site open (any page under that address), nocast switches to it; press again to cycle through matching tabs. Otherwise it opens a new tab. The first time, macOS asks to let nocast control Safari.
 - Browser: `browser chrome` selects Google Chrome and `browser helium` selects Helium for websites, YouTube search, and the tab list. `browser safari` is the default.
 - YouTube search: `opt+cmd+y` opens the search bar with a thin red border. Type and press return: if a youtube.com tab is open in your browser, it loads the results there and brings it to the front; otherwise it opens them in a new tab. Escape closes. Change the hotkey with a line like `youtube-search ctrl+opt+y`, or turn it off with `youtube-search off`. Your own app or website hotkeys take precedence.
-- Browser tabs: `opt+cmd+l` opens a blue-framed list of tabs across all windows in your configured browser. Use `J` and `K` to move down and up, press Return or a number shown on the right to switch to a tab, and press `D` to close the highlighted tab. When there are more than nine tabs, keep moving to reach the rest. Escape dismisses the list. Set `browser-tabs ctrl+opt+l` to change the hotkey or `browser-tabs off` to disable it.
-- Launcher: type, and the best match completes in grey. Its assigned shortcut appears on the right using macOS symbols (for example, `⌥J` or `⌥⌘G`), and updates as you cycle matches. Return opens it, up/down or tab cycles matches, escape closes. Type `?` and press return to open the config file in your default text editor.
+- The regular launcher opens as a single search field. Type an app name, page title, or URL, or press Down to browse everything. The list includes open tabs across the configured browser’s windows, running apps, and your configured apps and websites. Use the arrow keys or Tab to choose a result and Return to switch. Escape dismisses the bar. Option-Delete closes a selected tab. Type `?` and press Return to edit the config.
+- Set `launcher` to change the main shortcut. `opt+cmd+l` opens a separate blue switcher with browser pages first, then running apps and their windows. J or Down moves down, K or Up moves up, and Return focuses the selection. Press D to close the highlighted tab or window, or quit a highlighted app normally. App icons come from macOS. Page icons load from the site and use a globe when unavailable. Listing individual windows uses macOS window-control permission. Set `browser-tabs ctrl+opt+l` to change it or `browser-tabs off` to disable it.
 - `full` fills the screen except the menu bar and Dock. `next` moves the window to the next display, keeping its relative size and position.
 
 Logs: `~/Library/Logs/nocast.log` (errors only). Add a line `debug` to the config to log every step, and watch it live with `open -a Console ~/Library/Logs/nocast.log`.
 
 ## How it works
 
-About 800 lines of Rust in `src/`. A keyboard event tap (on its own thread) catches the configured hotkeys and swallows them; everything else passes through untouched. Window moves use the Accessibility API. GitHub Actions builds and signs (ad-hoc) on each push to `main` and publishes a release.
+The Rust code is in `src/`. nocast registers the configured global shortcuts with macOS, so the launcher can work before you approve window control. Window moves use the Accessibility API. GitHub Actions builds and signs (ad-hoc) on each push to `main` and publishes a release.
